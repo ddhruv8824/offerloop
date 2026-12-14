@@ -96,8 +96,10 @@ function summarise(group: SalaryObservation[], basis: string, years: number): Ma
 
 /**
  * The pay range similar roles publish. Tries the most specific group first (same role,
- * same experience, same city) and widens only when there are too few postings to say anything.
- * Returns null when even the widest group has fewer than 3 — better no answer than a made-up one.
+ * same experience, same city) and widens to all of India only when there are too few postings.
+ * It never widens past the person's experience: postings aimed at much more (or less) experience
+ * pay on a different scale, and a 2-year engineer can't be priced from 8-year postings.
+ * Returns null when there are fewer than 3 — better no answer than a made-up one.
  */
 export function marketRange(observations: SalaryObservation[], target: MarketTarget, match: MarketMatchers): MarketRange | null {
   // One posting counts once, however many times it was seen.
@@ -112,7 +114,6 @@ export function marketRange(observations: SalaryObservation[], target: MarketTar
   const tiers: [SalaryObservation[], string][] = [
     [local, `${target.targetRole} roles for ${about} in ${cities.join(" / ")}`],
     [exp, `${target.targetRole} roles for ${about}, across India`],
-    [role, `${target.targetRole} roles at all experience levels, across India`],
   ];
   const usable = tiers.filter(([group]) => group.length >= MIN_POSTINGS);
   if (!usable.length) return null;

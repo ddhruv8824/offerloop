@@ -56,7 +56,7 @@ test("market: only counts similar roles, and each posting once", () => {
   assert.equal(m.postings, 3, "the same job seen three times is one posting; other roles are ignored");
 });
 
-test("market: widens from city → India → all levels only when it must, and says so", () => {
+test("market: widens from city → India only when it must, and says so", () => {
   const pune = { location: "Pune" };
   // Only 2 in Bangalore, but 5 across India for this experience.
   const m = marketRange([obs(10, 14), obs(12, 18), obs(9, 13, pune), obs(11, 15, pune), obs(13, 19, pune)], target, match);
@@ -64,11 +64,13 @@ test("market: widens from city → India → all levels only when it must, and s
   assert.doesNotMatch(m.basis, /Bangalore/);
   assert.equal(m.postings, 5);
 
-  // Senior-only postings: nothing fits 2 years, so it falls back to all levels and says that.
+  // Senior-only postings: nothing fits 2 years. Pricing a 2-year engineer from 8-year
+  // postings gave asks many times their pay, so there's no market answer at all.
   const senior = { minExperience: 8, maxExperience: 12 };
-  const wide = marketRange([obs(30, 40, senior), obs(35, 45, senior), obs(32, 50, senior)], target, match);
-  assert.match(wide.basis, /all experience levels/);
-  assert.equal(wide.confidence, "low");
+  assert.equal(marketRange([obs(30, 40, senior), obs(35, 45, senior), obs(32, 50, senior)], target, match), null);
+  // Junior-only postings don't price a 10-year engineer either.
+  const junior = { minExperience: 0, maxExperience: 2 };
+  assert.equal(marketRange([obs(4, 6, junior), obs(5, 7, junior), obs(4, 8, junior)], { ...target, experienceYears: 10 }, match), null);
 });
 
 test("market: prefers a specific group once it has enough, over a bigger general one", () => {
