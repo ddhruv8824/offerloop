@@ -2,6 +2,8 @@ import { NextResponse, type NextRequest } from "next/server";
 import { nextRunAt, schedulerStatus } from "@/lib/server/automations/scheduler";
 import { parseWorkflow } from "@/lib/server/automations/validate";
 import { parseProfile } from "@/lib/server/jobs/request";
+import { listQueue } from "@/lib/server/repos/apply-queue";
+import { listRuns } from "@/lib/server/repos/runs";
 import { readStore, updateStore } from "@/lib/server/store";
 import { normaliseWorkflow } from "@/lib/workflow-defs";
 
@@ -14,10 +16,10 @@ export const GET = memberRoute(async (_req, _ctx, user) => {
   const data = await readStore(user.id);
   return NextResponse.json({
     workflows: data.workflows.map((wf) => ({ ...normaliseWorkflow(wf), nextRunAt: nextRunAt(wf) })),
-    runs: data.runs.slice(0, 30),
+    runs: await listRuns(user.id, 30),
     hasProfile: Boolean(data.profile),
     // The latest Hirist applications and whether the job agent is connected (never its key).
-    applyQueue: data.applyQueue.slice(0, 60),
+    applyQueue: await listQueue(user.id, 60),
     agent: data.agent
       ? { connected: true, createdAt: data.agent.createdAt, lastSeenAt: data.agent.lastSeenAt ?? null, problem: data.agent.problem ?? null }
       : { connected: false },

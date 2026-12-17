@@ -1,7 +1,7 @@
 import { loadWorkspace, readTailoredVersion } from "@offerloop/resume-studio/server";
 import { resumePdfBuffer } from "@offerloop/resume-studio/pdf";
 import { agentUser, notAgent } from "@/lib/server/agent-auth";
-import { readStore } from "@/lib/server/store";
+import { getItem } from "@/lib/server/repos/apply-queue";
 
 export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
@@ -19,7 +19,7 @@ export async function GET(req: Request) {
 
   let resume;
   if (itemId) {
-    const item = (await readStore(uid)).applyQueue.find((q) => q.id === itemId);
+    const item = await getItem(uid, itemId);
     if (!item?.resumeVersionId) return Response.json({ error: "No tailored resume for that job." }, { status: 404 });
     resume = (await readTailoredVersion(uid, item.resumeVersionId))?.resume;
     if (!resume) return Response.json({ error: "That tailored resume was deleted in Resume Studio." }, { status: 404 });

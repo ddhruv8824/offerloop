@@ -21,6 +21,7 @@ import { takeReadStats } from "@offerloop/storage";
 import { readStore } from "../store";
 import { allUserIds } from "../users";
 import { isRunActive, recoverStuckRuns, startScheduledRun, STUCK_AFTER_MS, type ScheduledStart } from "./engine";
+import { runningRuns } from "../repos/runs";
 import { setScheduleListener } from "./schedule-events";
 
 export const DEFAULT_TIME_ZONE = "Asia/Kolkata";
@@ -282,7 +283,8 @@ export function createScheduler(deps: SchedulerDeps, clock: Clock) {
       if (started) return;
       started = true;
       setScheduleListener({
-        saved: (uid, data) => planUser(uid, data),
+        // A save carries the workflows; runs live in their own table (stuck checks don't change here).
+        saved: (uid, data) => planUser(uid, { workflows: data.workflows, runs: [] }),
         runCrashed: (uid) => scheduleStuckCheck(uid, clock.now() + STUCK_CHECK_MS),
       });
       await track(loadAll());
@@ -358,9 +360,15 @@ const realClock: Clock = {
 const g = globalThis as unknown as { __offerloopScheduler?: { scheduler?: Scheduler; startedAt?: string; lastTickAt?: string; stats?: ReturnType<typeof setInterval> } };
 const state = (g.__offerloopScheduler ??= {});
 
+/** What planning one person's timers needs: their workflows, and their runs still marked running. */
+async function loadForScheduler(uid: string) {
+  const [data, runs] = await Promise.all([readStore(uid), runningRuns(uid)]);
+  return { workflows: data.workflows, runs };
+}
+
 function server(): Scheduler {
   return (state.scheduler ??= createScheduler(
-    { userIds: allUserIds, loadUser: readStore, startScheduled: startScheduledRun, recover: recoverStuckRuns, isRunActive },
+    { userIds: allUserIds, loadUser: loadForScheduler, startScheduled: startScheduledRun, recover: recoverStuckRuns, isRunActive },
     realClock,
   ));
 }

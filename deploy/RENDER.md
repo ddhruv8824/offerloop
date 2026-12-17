@@ -62,6 +62,9 @@ first start.
 5. When it's live, copy its address, e.g. `https://offerloop-xxxx.onrender.com`.
 6. Check it's using the database: open `https://offerloop-xxxx.onrender.com/api/health`.
    It should say `"storage":"database"`. (`"files"` means `DATABASE_URL` is missing.)
+   On every start, before the site comes up, the server brings the database tables up to
+   date (`prisma migrate deploy`, in the **Logs** tab). If that fails, the new version doesn't
+   start and the old one keeps running.
 7. Open the site and sign up with your admin email — you're in. Invite others from the
    **Admin** page.
 

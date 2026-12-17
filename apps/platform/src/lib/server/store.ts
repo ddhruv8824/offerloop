@@ -4,7 +4,8 @@
 //
 //   users/<uid>/automations      everything one person's automations need (StoreData)
 //   users/<uid>/learn-notes/<k>  their AI study notes, one per tool (large, so kept apart)
-//   market                       pay seen in public job postings — shared by everyone
+//   market                       when each role's salary sample last ran — shared by everyone
+//                                (the pay itself is in the salary_observations table)
 //   index/agent-keys/<hash>      which person a job-agent key belongs to
 //   index/approval-links/<hash>  which person a one-tap approval link belongs to
 //
@@ -12,23 +13,17 @@
 import path from "node:path";
 import { openStorage } from "@offerloop/storage";
 import { storeSaved } from "./automations/schedule-events";
-import { trimQueue, type ApplyItem } from "@/lib/apply-queue";
 import type { SearchProfile } from "@/lib/jobs";
 import type { LearnItem } from "@/lib/learn";
-import type { SalaryObservation } from "@/lib/salary";
-import type { Workflow, WorkflowRun } from "@/lib/workflow-defs";
+import type { Workflow } from "@/lib/workflow-defs";
 import type { ApprovalLink } from "./approval-links";
 import type { SignalResult } from "./notify/signal";
 
 export interface StoreData {
   profile?: SearchProfile;
   workflows: Workflow[];
-  /** Newest first, capped. */
-  runs: WorkflowRun[];
   /** Per workflow: job ids already reported, so a daily run only shows what's new. */
   seenJobs: Record<string, string[]>;
-  /** Approved Hirist jobs waiting for (or done by) the job agent on the user's PC. */
-  applyQueue: ApplyItem[];
   /** Tools the approved jobs ask for that aren't on the profile yet (see lib/learn.ts). */
   learning: LearnItem[];
   /** Signal alerts: CallMeBot account id and key (the key encrypted, see secret-box.ts). */
@@ -49,18 +44,13 @@ export interface StoreData {
   };
 }
 
-/** Shared by everyone: pay published in job postings, and when each role was last sampled. */
+/** Shared by everyone: when each role's wide salary sample last ran. (The pay data itself is in the salary_observations table.) */
 export interface MarketData {
-  salaryObservations: SalaryObservation[];
   /** Per role keyword: when its wide salary sample last ran. */
   marketScans: Record<string, string>;
 }
 
-const MAX_RUNS = 100;
 const MAX_SEEN = 3000;
-const MAX_OBSERVATIONS = 4000;
-/** Pay goes stale: postings older than this no longer describe today's market. */
-const OBSERVATION_DAYS = 120;
 
 const dir = () => process.env.OFFERLOOP_DATA_DIR || process.env.JOBSWITCH_DATA_DIR || path.join(process.cwd(), ".data");
 export const platformStorage = () => openStorage({ fileRoot: dir(), namespace: "platform" });
@@ -87,7 +77,7 @@ function serialized<T>(key: string, work: () => Promise<T>): Promise<T> {
 
 /* ── One person's automations ─────────────────────────── */
 
-const empty = (): StoreData => ({ workflows: [], runs: [], seenJobs: {}, applyQueue: [], learning: [], approvalLinks: [] });
+const empty = (): StoreData => ({ workflows: [], seenJobs: {}, learning: [], approvalLinks: [] });
 
 // On a one-person install, the data from before accounts moves to the local user on first use.
 let localAdopted: Promise<void> | null = null;
@@ -99,8 +89,15 @@ async function adoptLocal(uid: string) {
   }
 }
 
-/** A saved document as StoreData (older documents may still carry the shared market fields). */
-function fromSaved(saved: (Partial<StoreData> & Partial<MarketData>) | null): StoreData {
+/** Fields older documents may still carry, from before the shared market document. */
+type OldFields = { salaryObservations?: unknown; marketScans?: unknown };
+
+/**
+ * A saved document as StoreData (older documents may still carry the shared market fields).
+ * Data that has moved to a table (runs, the apply queue) stays in the document as it was, untouched
+ * and unread, until it's removed on purpose — see scripts/copy-kv-to-tables.ts.
+ */
+function fromSaved(saved: (Partial<StoreData> & OldFields) | null): StoreData {
   const { salaryObservations: _s, marketScans: _m, ...mine } = saved ?? {};
   return { ...empty(), ...mine };
 }
@@ -112,15 +109,13 @@ const damaged = (err: unknown) =>
 async function load(uid: string): Promise<StoreData> {
   await adoptLocal(uid);
   try {
-    return fromSaved(await platformStorage().get<Partial<StoreData> & Partial<MarketData>>(userKey(uid, "automations")));
+    return fromSaved(await platformStorage().get<Partial<StoreData> & OldFields>(userKey(uid, "automations")));
   } catch (err) {
     throw damaged(err);
   }
 }
 
 function trim(data: StoreData) {
-  data.runs = data.runs.slice(0, MAX_RUNS);
-  data.applyQueue = trimQueue(data.applyQueue);
   for (const id of Object.keys(data.seenJobs)) data.seenJobs[id] = data.seenJobs[id].slice(-MAX_SEEN);
 }
 
@@ -149,37 +144,11 @@ export function updateStore<T>(uid: string, change: (data: StoreData) => T | Pro
   });
 }
 
-/**
- * Like updateStore, but the write only lands if no other server process wrote this person's
- * data since it was read (else it reads again and re-applies `change`, so `change` must only
- * depend on the data it's given). Used where two servers acting at once would be wrong, e.g.
- * both starting the same scheduled slot while Render runs the old and new server side by side.
- */
-export function updateStoreAtomic<T>(uid: string, change: (data: StoreData) => T | Promise<T>): Promise<T> {
-  return serialized(`user:${uid}`, async () => {
-    await adoptLocal(uid);
-    const written: { data?: StoreData } = {};
-    let result: T;
-    try {
-      result = await platformStorage().update<Partial<StoreData> & Partial<MarketData>, T>(userKey(uid, "automations"), async (current) => {
-      const data = fromSaved(current);
-      const out = await change(data);
-      trim(data);
-      written.data = data;
-      return { value: data, result: out };
-      });
-    } catch (err) {
-      if (err instanceof SyntaxError) throw damaged(err);
-      throw err;
-    }
-    if (written.data) storeSaved(uid, written.data);
-    return result;
-  });
-}
-
 /* ── Shared market data ───────────────────────────────── */
 
-const emptyMarket = (): MarketData => ({ salaryObservations: [], marketScans: {} });
+// The document may still hold the pay data from before the salary_observations table
+// ("salaryObservations"): it's kept as it is (copied into the table, never deleted here).
+const emptyMarket = (): MarketData => ({ marketScans: {} });
 
 export function readMarket(): Promise<MarketData> {
   return serialized("market", async () => ({ ...emptyMarket(), ...(await platformStorage().get<Partial<MarketData>>("market")) }));
@@ -189,8 +158,6 @@ export function updateMarket<T>(change: (data: MarketData) => T): Promise<T> {
   return serialized("market", async () => {
     const data = { ...emptyMarket(), ...(await platformStorage().get<Partial<MarketData>>("market")) };
     const result = change(data);
-    const cutoff = new Date(Date.now() - OBSERVATION_DAYS * 86_400_000).toISOString();
-    data.salaryObservations = data.salaryObservations.filter((o) => o.seenAt >= cutoff).slice(-MAX_OBSERVATIONS);
     await platformStorage().set("market", data);
     return result;
   });

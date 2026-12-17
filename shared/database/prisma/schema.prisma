@@ -1,0 +1,165 @@
+// Offerloop's relational data, moving out of the offerloop_kv key/value table one feature at a
+// time (see README.md). Conventions, for every table added later:
+//
+//   • Tables live in the "platform" Postgres schema: apart from offerloop_kv (public) and from
+//     the job agent's own Prisma tables, and not exposed by Supabase's public REST API.
+//   • Models are singular PascalCase (SalaryObservation); tables plural snake_case
+//     (salary_observations); columns snake_case, mapped to camelCase fields.
+//   • Ids are text (existing ids are short strings; new ones are UUIDs). Times are timestamptz.
+//   • user_id is the Supabase account id (or "local" on a one-person install). It gets a foreign
+//     key once users have their own table.
+//   • JSONB holds snapshots that are always read and written whole (a run's steps and jobs);
+//     anything queried or shared on its own gets columns or its own table.
+
+generator client {
+  provider = "prisma-client"
+  output   = "../src/generated"
+}
+
+datasource db {
+  provider = "postgresql"
+  schemas  = ["platform"]
+}
+
+/// Pay published in public job postings, shared by everyone. One row per posting: a newer
+/// sighting replaces the older one. Kept for 120 days, at most 4,000 rows (see the platform's
+/// salary repository).
+model SalaryObservation {
+  jobId         String   @id @map("job_id")
+  title         String
+  company       String
+  location      String
+  /// Lakh per annum. 0 when the posting only said "up to".
+  minLpa        Float    @map("min_lpa")
+  maxLpa        Float    @map("max_lpa")
+  minExperience Float?   @map("min_experience")
+  maxExperience Float?   @map("max_experience")
+  source        String
+  seenAt        DateTime @map("seen_at") @db.Timestamptz(3)
+
+  @@index([seenAt(sort: Desc)])
+  @@map("salary_observations")
+  @@schema("platform")
+}
+
+enum ApplyStatus {
+  queued          // waiting for the job agent
+  in_progress     // the agent took it
+  applied
+  already_applied
+  needs_input     // Hirist wants answers: finish it on Hirist
+  skipped         // not a one-click Hirist job
+  failed
+  removed         // taken back by the user before the agent got to it
+
+  @@map("apply_status")
+  @@schema("platform")
+}
+
+/// Approved Hirist jobs waiting for (or done by) the job agent on the user's PC. Claiming,
+/// reporting and the 15-a-day limit run in transactions holding a per-user lock (see the
+/// platform's apply-queue repository). Kept: everything active, plus the newest finished ones
+/// up to 300 per user.
+///
+/// Also in the migration SQL (Prisma can't express it): one active-or-done item per Hirist job
+/// per user — a failed or removed one may be queued again:
+///   UNIQUE (user_id, hirist_id) WHERE status NOT IN ('failed', 'removed')
+model ApplyQueueItem {
+  id              String      @id
+  /// Insertion order: claims go oldest first, lists newest first.
+  seq             BigInt      @unique @default(autoincrement())
+  userId          String      @map("user_id")
+  /// The run that approved it. Set to null when that run is trimmed away.
+  runId           String?     @map("run_id")
+  run             WorkflowRun? @relation(fields: [runId], references: [id], onDelete: SetNull)
+  /// Offerloop's job id, e.g. "Hirist:1671060".
+  jobId           String      @map("job_id")
+  hiristId        String      @map("hirist_id")
+  title           String
+  company         String
+  location        String?
+  url             String
+  workflowName    String      @map("workflow_name")
+  status          ApplyStatus
+  message         String?
+  /// The resume tailored to this job (a Resume Studio version id).
+  resumeVersionId String?     @map("resume_version_id")
+  /// The browser has put the result on the Tracker.
+  trackerSynced   Boolean?    @map("tracker_synced")
+  queuedAt        DateTime    @map("queued_at") @db.Timestamptz(3)
+  updatedAt       DateTime    @map("updated_at") @db.Timestamptz(3)
+  /// When the agent took it: counts towards the daily limit.
+  claimedAt       DateTime?   @map("claimed_at") @db.Timestamptz(3)
+
+  @@index([userId, status, queuedAt])
+  @@index([userId, claimedAt])
+  @@index([userId, updatedAt(sort: Desc)])
+  @@map("apply_queue")
+  @@schema("platform")
+}
+
+enum RunStatus {
+  running
+  waiting_approval
+  completed
+  failed
+  cancelled
+
+  @@map("run_status")
+  @@schema("platform")
+}
+
+enum RunStartedBy {
+  schedule
+  manual
+
+  @@map("run_started_by")
+  @@schema("platform")
+}
+
+/// One run of a workflow: its steps, the jobs it found, and where it is. Kept: the newest 100
+/// per user. A step's work happens outside any transaction; claiming a step and recording its
+/// result each lock the run's row (SELECT … FOR UPDATE), so the engine, the user's approve or
+/// cancel, and stuck-run recovery never overwrite each other.
+///
+/// Also in the migration SQL: a partial index on running runs, for stuck-run checks:
+///   (user_id) WHERE status = 'running'
+model WorkflowRun {
+  id             String         @id
+  userId         String         @map("user_id")
+  /// The workflow (still in offerloop_kv; it gets a foreign key when workflows have a table).
+  workflowId     String         @map("workflow_id")
+  workflowName   String         @map("workflow_name")
+  startedBy      RunStartedBy   @map("started_by")
+  /// The schedule slot a scheduled run is for; null for manual runs. Unique per workflow, so
+  /// one slot can never start two runs — even from two servers at once.
+  scheduledFor   DateTime?      @map("scheduled_for") @db.Timestamptz(3)
+  status         RunStatus
+  /// Index of the step to run next.
+  cursor         Int
+  /// Times the run was picked up again after a server restart cut a step off.
+  restarts       Int?
+  startedAt      DateTime       @map("started_at") @db.Timestamptz(3)
+  finishedAt     DateTime?      @map("finished_at") @db.Timestamptz(3)
+  /// For workflows that start from a pasted job link.
+  jobUrl         String?        @map("job_url")
+  error          String?
+  /// RunStep[]: a snapshot, always read and written with the run.
+  steps          Json           @db.JsonB
+  /// RunJob[]: the jobs this run found, as they were then (title, score, insights…).
+  jobs           Json           @db.JsonB
+  /// Job ids the user approved (null until they do: then only these continue).
+  approvedJobIds Json?          @map("approved_job_ids") @db.JsonB
+  /// Job ids the run wants on the Tracker.
+  trackerJobIds  Json?          @map("tracker_job_ids") @db.JsonB
+  trackerApplied Boolean?       @map("tracker_applied")
+  /// TailoredResume[]: resumes the "Tailor my resume" step made.
+  tailored       Json?          @db.JsonB
+  applyQueueItems ApplyQueueItem[]
+
+  @@unique([userId, workflowId, scheduledFor])
+  @@index([userId, startedAt(sort: Desc)])
+  @@index([userId, workflowId, status])
+  @@map("workflow_runs")
+  @@schema("platform")
+}

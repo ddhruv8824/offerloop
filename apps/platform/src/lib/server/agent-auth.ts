@@ -44,3 +44,10 @@ export async function agentUser(req: Request): Promise<string | null> {
 
 export const notAgent = () =>
   Response.json({ error: "Unknown or old agent key. Make a new one on Offerloop's Automations page." }, { status: 401 });
+
+/** Note that the agent checked in (shown on the Automations page). */
+export async function agentSeen(uid: string): Promise<void> {
+  await updateStore(uid, (data) => {
+    if (data.agent) data.agent.lastSeenAt = new Date().toISOString();
+  });
+}

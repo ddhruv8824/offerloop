@@ -1,20 +1,20 @@
-// Run: node --import tsx --test scripts/scheduler.test.mjs            (file storage)
-//      DATABASE_URL=postgres://… node --import tsx --test scripts/scheduler.test.mjs   (Postgres)
+// Run: TEST_DATABASE_URL=postgres://… node --import tsx --test scripts/scheduler.test.mjs
+// (runs live in the workflow_runs table, so these need a database; skipped without one)
 //
 // The timer scheduler, on a fake clock: runs at the workflow's time (not before), retries
 // once 30 minutes later, catches up after downtime, follows edits without reads, finds
 // stuck runs, never starts a slot twice, and reads documents only when it has to.
 import assert from "node:assert/strict";
-import { mkdtempSync, mkdirSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import path from "node:path";
-import { test } from "node:test";
+import { test as nodeTest } from "node:test";
+import { skipWithoutDb, TEST_DB, useTestDatabase } from "./test-db.mjs";
 
-process.env.OFFERLOOP_DATA_DIR = mkdtempSync(path.join(tmpdir(), "offerloop-scheduler-"));
-const PG = Boolean(process.env.DATABASE_URL);
+// Every test here needs the database.
+const test = skipWithoutDb ? (name) => nodeTest(name, { skip: skipWithoutDb }, () => {}) : nodeTest;
+if (TEST_DB) await useTestDatabase();
 
 const storage = await import("@offerloop/storage");
 const store = await import("../src/lib/server/store.ts");
+const runsRepo = await import("../src/lib/server/repos/runs.ts");
 const engine = await import("../src/lib/server/automations/engine.ts");
 const events = await import("../src/lib/server/automations/schedule-events.ts");
 const S = await import("../src/lib/server/automations/scheduler.ts");
@@ -90,7 +90,7 @@ async function scheduler(users, { start = T0, failStarts = 0, active = () => fal
     userIds: async () => users,
     loadUser: async (u) => {
       calls.loads.push(u);
-      return store.readStore(u);
+      return load(u);
     },
     startScheduled: async (u, wfId, slot) => {
       calls.tries += 1;
@@ -98,16 +98,14 @@ async function scheduler(users, { start = T0, failStarts = 0, active = () => fal
         failures -= 1;
         throw new Error("database hiccup");
       }
-      const result = await store.updateStoreAtomic(u, (d) => engine.addScheduledRun(d, wfId, slot));
+      const result = await engine.createScheduledRun(u, wfId, slot);
       if (result.status === "started") calls.starts.push({ u, wfId, slot });
       return result;
     },
     recover: async (u, now) => {
       calls.recovered.push({ u, now });
       // Like recoverStuckRuns: a run cut off by a restart is failed here (no background steps in tests).
-      await store.updateStore(u, (d) => {
-        for (const r of d.runs) if (r.status === "running") r.status = "failed";
-      });
+      for (const run of await runsRepo.runningRuns(u)) await runsRepo.withRun(u, run.id, (r) => void (r.status = "failed"));
       return 1;
     },
     isRunActive: active,
@@ -119,13 +117,16 @@ async function scheduler(users, { start = T0, failStarts = 0, active = () => fal
   return { sch, clock, calls };
 }
 
+/** What the server's scheduler loads for one person: workflows (their document) and running runs (the table). */
+const load = async (u) => ({ workflows: (await store.readStore(u)).workflows, runs: await runsRepo.runningRuns(u) });
+
 async function user(workflows, runs = []) {
   const u = uid();
   events.setScheduleListener(null); // set up quietly; the scheduler reads it at start
   await store.updateStore(u, (d) => {
     d.workflows = workflows;
-    d.runs = runs;
   });
+  await runsRepo.importRuns(u, runs);
   return u;
 }
 
@@ -144,7 +145,7 @@ test("fires at 09:00 in the workflow's time zone, not a second before, then plan
   assert.equal(calls.starts[0].slot, NINE);
 
   const doc = await store.readStore(u);
-  assert.equal(doc.runs.length, 1);
+  assert.equal((await runsRepo.listRuns(u, 100)).length, 1);
   assert.equal(doc.workflows[0].lastScheduledFor, iso(NINE), "the 'done' flag");
   assert.equal(sch.planned()[0].at, NINE + DAY, "tomorrow 09:00");
   assert.equal(sch.planned()[0].retryAt, null, "no retry after a success");
@@ -294,7 +295,7 @@ test("two servers (old and new, during a deploy) firing the same slot start it o
   const a = await scheduler([u]);
   const bClock = fakeClock(T0);
   const b = S.createScheduler(
-    { userIds: async () => [u], loadUser: store.readStore, startScheduled: (x, w, s) => store.updateStoreAtomic(x, (d) => engine.addScheduledRun(d, w, s)), recover: async () => 0, isRunActive: () => false },
+    { userIds: async () => [u], loadUser: load, startScheduled: engine.createScheduledRun, recover: async () => 0, isRunActive: () => false },
     bClock,
   );
   await b.start();
@@ -304,7 +305,7 @@ test("two servers (old and new, during a deploy) firing the same slot start it o
   const [ra, rb] = await Promise.all([a.sch.tick(), b.tick()]);
   b.stop();
   events.setScheduleListener(null);
-  const runs = (await store.readStore(u)).runs;
+  const runs = await runsRepo.listRuns(u, 100);
   assert.equal(runs.length, 1, "one run");
   assert.equal(ra.started.length + rb.started.length, 1);
 });
@@ -314,7 +315,7 @@ test("two servers (old and new, during a deploy) firing the same slot start it o
 test("a run left 'running' by a dead server is checked once it could be stuck, and only then", async () => {
   const wf = workflow({ enabled: false });
   const stepStart = iso(T0 - 2 * MIN);
-  const run = { id: "r1", workflowId: wf.id, workflowName: "x", startedBy: "schedule", status: "running", startedAt: stepStart, cursor: 0, steps: [{ uid: "s1", actionId: "find_jobs", status: "running", startedAt: stepStart }], jobs: [] };
+  const run = { id: `r${n++}`, workflowId: wf.id, workflowName: "x", startedBy: "schedule", status: "running", startedAt: stepStart, cursor: 0, steps: [{ uid: "s1", actionId: "find_jobs", status: "running", startedAt: stepStart }], jobs: [] };
   const u = await user([wf], [run]);
   const { sch, clock, calls } = await scheduler([u]);
   const due = T0 - 2 * MIN + S.STUCK_CHECK_MS;
@@ -330,9 +331,10 @@ test("a run left 'running' by a dead server is checked once it could be stuck, a
 
 test("a run this server is working on isn't checked; one that crashed here is, 7½ minutes later", async () => {
   const wf = workflow({ enabled: false });
-  const run = { id: "mine", workflowId: wf.id, workflowName: "x", startedBy: "manual", status: "running", startedAt: iso(T0), cursor: 0, steps: [], jobs: [] };
+  const mine = `mine${n++}`;
+  const run = { id: mine, workflowId: wf.id, workflowName: "x", startedBy: "manual", status: "running", startedAt: iso(T0), cursor: 0, steps: [], jobs: [] };
   const u = await user([wf], [run]);
-  const { sch, clock, calls } = await scheduler([u], { active: (id) => id === "mine" });
+  const { sch, clock, calls } = await scheduler([u], { active: (id) => id === mine });
   assert.deepEqual(sch.stuckChecks(), [], "active here: not stuck");
   events.runCrashed(u);
   assert.deepEqual(sch.stuckChecks(), [{ uid: u, at: T0 + S.STUCK_CHECK_MS }]);
@@ -345,17 +347,8 @@ test("a run this server is working on isn't checked; one that crashed here is, 7
 test("one person's damaged data doesn't stop the others; it's read again 5 minutes later", async () => {
   const good = await user([workflow()]);
   const bad = await user([workflow()]);
-  if (PG) {
-    const { createRequire } = await import("node:module");
-    const postgres = createRequire(import.meta.resolve("@offerloop/storage"))("postgres");
-    const sql = postgres(process.env.DATABASE_URL, { max: 1, onnotice: () => {} });
-    await sql`update offerloop_kv set value = '{not json' where key = ${`platform/users/${bad}/automations`}`;
-    await sql.end();
-  } else {
-    const dir = path.join(process.env.OFFERLOOP_DATA_DIR, "users", bad);
-    mkdirSync(dir, { recursive: true });
-    writeFileSync(path.join(dir, "automations.json"), "{not json");
-  }
+  const { database } = await import("@offerloop/database");
+  await database().$executeRaw`UPDATE public.offerloop_kv SET value = '{not json' WHERE key = ${`platform/users/${bad}/automations`}`;
   const { sch, clock, calls } = await scheduler([good, bad]);
   assert.deepEqual(sch.planned().map((p) => p.uid), [good]);
   await clock.advanceTo(T0 + S.LOAD_RETRY_MS, sch);
@@ -375,7 +368,8 @@ test("people who left lose their timers at the next refresh", async () => {
   assert.deepEqual(sch.planned().map((p) => p.uid), [stays]);
 });
 
-test.after(async () => {
+nodeTest.after(async () => {
   current?.stop();
   await storage.closeStorage();
+  await (await import("@offerloop/database")).closeDatabase();
 });

@@ -1,6 +1,6 @@
-import { FINAL_STATUSES, report, type AgentReport } from "@/lib/apply-queue";
-import { agentUser, notAgent } from "@/lib/server/agent-auth";
-import { updateStore } from "@/lib/server/store";
+import { FINAL_STATUSES, type AgentReport } from "@/lib/apply-queue";
+import { agentSeen, agentUser, notAgent } from "@/lib/server/agent-auth";
+import { reportResult } from "@/lib/server/repos/apply-queue";
 
 export const dynamic = "force-dynamic";
 
@@ -14,10 +14,8 @@ export async function POST(req: Request) {
   if (typeof body.id !== "string" || !ACCEPTED.includes(body.status as AgentReport)) {
     return Response.json({ error: "Send { id, status, message }." }, { status: 400 });
   }
-  const item = await updateStore(uid, (data) => {
-    if (data.agent) data.agent.lastSeenAt = new Date().toISOString();
-    return report(data.applyQueue, body.id as string, body.status as AgentReport, typeof body.message === "string" ? body.message : undefined);
-  });
+  await agentSeen(uid);
+  const item = await reportResult(uid, body.id, body.status as AgentReport, typeof body.message === "string" ? body.message : undefined);
   if (!item) return Response.json({ error: "That job isn't waiting for a result (already reported, or not taken)." }, { status: 409 });
   return Response.json({ ok: true, status: item.status });
 }

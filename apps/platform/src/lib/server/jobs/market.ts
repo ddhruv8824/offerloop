@@ -2,6 +2,7 @@
 // answer "what do roles like this pay?" from them.
 import { locationFit, roleRelevance, type FoundJob, type SearchProfile } from "@/lib/jobs";
 import { marketRange, type MarketRange, type SalaryObservation } from "@/lib/salary";
+import { listObservations, recordObservations } from "../repos/salary";
 import { readMarket, updateMarket } from "../store";
 import { withStatedSalary } from "./enrich";
 import { hiristSalarySample } from "./providers/hirist";
@@ -30,12 +31,7 @@ export async function recordSalaries(jobs: FoundJob[]): Promise<number> {
   const now = new Date().toISOString();
   const fresh = jobs.map((j) => toObservation(withStatedSalary(j), now)).filter((o): o is SalaryObservation => o !== null);
   if (!fresh.length) return 0;
-  await updateMarket((data) => {
-    const byId = new Map(data.salaryObservations.map((o) => [o.jobId, o]));
-    for (const o of fresh) byId.set(o.jobId, o);
-    data.salaryObservations = [...byId.values()];
-  });
-  return fresh.length;
+  return recordObservations(fresh);
 }
 
 // One sample per role at a time, even if several requests ask at once.
@@ -76,7 +72,7 @@ export interface SalaryMarket {
 /** What roles like this person's target pay, from everything collected so far. */
 export async function salaryMarket(profile: SearchProfile): Promise<SalaryMarket> {
   await refreshSample(profile.targetRole);
-  const { salaryObservations } = await readMarket();
+  const salaryObservations = await listObservations();
   const cities = profile.locations.filter((c) => !/remote/i.test(c));
   const range = marketRange(salaryObservations, profile, {
     sameRole: (title) => roleRelevance(title, profile.targetRole) >= 0.7,

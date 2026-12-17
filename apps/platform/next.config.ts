@@ -15,7 +15,9 @@ const nextConfig: NextConfig = {
   basePath: basePath || undefined,
   env: { NEXT_PUBLIC_BASE_PATH: basePath },
   // Tool modules ship TypeScript source; Next compiles them with the app.
-  transpilePackages: ["@offerloop/resume-studio", "@offerloop/storage"],
+  transpilePackages: ["@offerloop/database", "@offerloop/resume-studio", "@offerloop/storage"],
+  // Prisma's Postgres driver stays a normal Node package (not bundled).
+  serverExternalPackages: ["pg", "@prisma/adapter-pg"],
   // Code Practice (the in-app editor) was replaced by DSA Prep (LeetCode lists).
   async redirects() {
     return [

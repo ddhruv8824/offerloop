@@ -2,7 +2,7 @@ import { notFound } from "next/navigation";
 import { readTailoredVersion } from "@offerloop/resume-studio/server";
 import { TailoredReview, type ReviewItem } from "@/components/automations/TailoredReview";
 import { requirePageMember } from "@/lib/server/auth/gate";
-import { readStore } from "@/lib/server/store";
+import { getRun } from "@/lib/server/repos/runs";
 
 export const dynamic = "force-dynamic";
 
@@ -10,7 +10,7 @@ export const dynamic = "force-dynamic";
 export default async function TailoredResumesPage({ params }: { params: Promise<{ runId: string }> }) {
   const { runId } = await params;
   const account = await requirePageMember(`/automations/runs/${runId}/resumes`);
-  const run = (await readStore(account.id)).runs.find((r) => r.id === runId);
+  const run = await getRun(account.id, runId);
   if (!run) notFound();
 
   const items: ReviewItem[] = await Promise.all(
