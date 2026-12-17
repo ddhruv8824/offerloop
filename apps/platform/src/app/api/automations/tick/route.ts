@@ -10,8 +10,9 @@ export const dynamic = "force-dynamic";
  *
  *   curl -X POST https://your-site/api/automations/tick -H "Authorization: Bearer $CRON_SECRET"
  *
- * Disabled unless CRON_SECRET is set. It runs the same check as the built-in timer, so
- * calling both is harmless — a schedule slot can only ever start one run.
+ * Disabled unless CRON_SECRET is set. It wakes the server, and starts only what is overdue
+ * (a timer that couldn't fire while the server slept); otherwise it reads nothing. Calling it
+ * alongside the built-in timers is harmless — a schedule slot can only ever start one run.
  */
 export async function POST(req: NextRequest) {
   const secret = process.env.CRON_SECRET ?? "";

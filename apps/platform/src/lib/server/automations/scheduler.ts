@@ -1,191 +1,398 @@
-// Server only. The built-in "cron": every 30 seconds, start any workflow whose schedule is due.
+// Server only. Starts scheduled workflows at their time, with in-memory timers.
 //
-// Runs inside the one always-on server process, so there is nothing extra to deploy or pay
-// for. Hosts that put the server to sleep can call POST /api/automations/tick from an
-// outside timer instead — it runs the same check.
+// No polling: each enabled workflow has one timer for its next slot (e.g. tomorrow 09:00).
+//   • Startup: read each person's automations once, then plan their timers. A slot missed
+//     while the server was down is due straight away (once, for the latest missed slot).
+//   • At the slot: start the run with one atomic document write (records lastScheduledFor and
+//     creates the run). If that fails, try once more RETRY_AFTER_MS later (09:30); if that
+//     fails too, wait for the next slot.
+//   • Every save of a person's automations re-plans their timers from the saved data, so
+//     creating, editing, disabling and deleting workflows need no extra reads.
+//   • Stuck runs (a restart cut one off) are only possible after a restart or a crash, so
+//     they're checked just then: STUCK_CHECK_MS after a "running" run's step started.
+//   • Every REFRESH_MS everything is re-read and re-planned (repairs drift, e.g. an edit
+//     that reached the old server during a deploy).
 //
-// A tick asks the small schedule index (schedule-index.ts) what is due and what may be stuck,
-// and reads a person's full automations document only when one of theirs actually is. The
-// index is rebuilt from the documents at startup and every RECONCILE_MS, which also fills it
-// the first time and repairs anything a failed sync missed.
-import { dueSlot, nextOccurrence, type Schedule } from "@/lib/schedule";
-import type { Workflow } from "@/lib/workflow-defs";
+// POST /api/automations/tick (the outside pinger that keeps a sleeping host awake) calls
+// tick(), which only fires timers that are overdue. It reads nothing otherwise.
+import { dueSlot, nextOccurrence, isValidTimeZone, type Schedule } from "@/lib/schedule";
+import type { Workflow, WorkflowRun } from "@/lib/workflow-defs";
 import { takeReadStats } from "@offerloop/storage";
 import { readStore } from "../store";
 import { allUserIds } from "../users";
-import { recoverStuckRuns, startScheduledRun, STUCK_AFTER_MS, type ScheduledStart } from "./engine";
-import { rowsFor, scheduleIndex, takeDirty, markDirty, timeZoneOf, type ScheduleIndex } from "./schedule-index";
+import { isRunActive, recoverStuckRuns, startScheduledRun, STUCK_AFTER_MS, type ScheduledStart } from "./engine";
+import { setScheduleListener } from "./schedule-events";
 
-export { DEFAULT_TIME_ZONE, timeZoneOf } from "./schedule-index";
+export const DEFAULT_TIME_ZONE = "Asia/Kolkata";
+const MIN = 60_000;
+/** After a failed start, try once more this much later (09:00 → 09:30). */
+export const RETRY_AFTER_MS = 30 * MIN;
+/** Check a possibly-stuck run once it has been still for longer than the engine's limit. */
+export const STUCK_CHECK_MS = STUCK_AFTER_MS + 30_000;
+/** Re-read everyone and re-plan this often. */
+export const REFRESH_MS = 6 * 60 * MIN;
+/** Timers never wait longer than this before re-checking the clock (setTimeout limits, clock changes). */
+export const MAX_TIMER_MS = 6 * 60 * MIN;
+/** A person whose data couldn't be read is tried again after this. */
+export const LOAD_RETRY_MS = 5 * MIN;
+/** The pinger fires timers this late (the process was paused or busy). */
+const OVERDUE_MS = MIN;
+const STATS_MS = 60 * MIN;
 
-const TICK_MS = 30_000;
-/** Rebuild the index from every document this often (and at startup). */
-export const RECONCILE_MS = 6 * 60 * 60_000;
-/** A slot whose start keeps failing is given up after this many claims (each CLAIM_TTL_MS apart). */
-export const MAX_CLAIM_ATTEMPTS = 3;
-const DUE_BATCH = 50;
-const STATS_MS = 60 * 60_000;
-
-// On globalThis so a dev hot-reload (or a second copy of this module) never starts a second timer.
-const g = globalThis as unknown as {
-  __offerloopScheduler?: { timer?: ReturnType<typeof setInterval>; ticking: boolean; startedAt?: string; lastTickAt?: string; reconciledAt?: number; statsAt?: number };
-};
-const state = (g.__offerloopScheduler ??= { ticking: false });
+export const timeZoneOf = (wf: Pick<Workflow, "timezone">) => (isValidTimeZone(wf.timezone) ? wf.timezone : DEFAULT_TIME_ZONE);
 
 export function nextRunAt(wf: Workflow, now = Date.now()): string | null {
   if (!wf.enabled || wf.trigger.kind === "manual") return null;
   return new Date(nextOccurrence(wf.trigger as Schedule, now, timeZoneOf(wf))).toISOString();
 }
 
-/** What a tick works with. Tests pass fakes; the server uses the real ones. */
+/* ── The scheduler (a factory, so tests can give it a fake clock and fake engine) ── */
+
+export interface Clock {
+  now(): number;
+  setTimeout(fn: () => void, ms: number): unknown;
+  clearTimeout(handle: unknown): void;
+}
+
 export interface SchedulerDeps {
-  index: ScheduleIndex;
   userIds: () => Promise<string[]>;
-  /** One person's workflows and runs (only read when reconciling or syncing a dirty person). */
-  loadUser: (uid: string) => Promise<Parameters<typeof rowsFor>[1]>;
+  loadUser: (uid: string) => Promise<{ workflows: Workflow[]; runs: WorkflowRun[] }>;
   startScheduled: (uid: string, workflowId: string, slot: number) => Promise<ScheduledStart>;
   recover: (uid: string, now: number) => Promise<number>;
+  isRunActive: (runId: string) => boolean;
 }
 
-const realDeps = (): SchedulerDeps => ({
-  index: scheduleIndex(),
-  userIds: allUserIds,
-  loadUser: readStore,
-  startScheduled: startScheduledRun,
-  recover: recoverStuckRuns,
-});
+/** What one workflow's timers need, copied from the document when it was last seen. */
+interface Plan {
+  uid: string;
+  workflowId: string;
+  name: string;
+  trigger: Schedule;
+  timeZone: string;
+  savedAt: number;
+  /** The last slot recorded in the document (lastScheduledFor). */
+  last: number | null;
+  /** A slot this process is done with without recording it (its retry is pending or it was given up). */
+  handled: number | null;
+}
 
+interface Entry {
+  plan: Plan;
+  mainAt: number;
+  main?: unknown;
+  retry?: { slot: number; at: number; handle: unknown };
+}
+
+const ms = (iso: string | undefined) => {
+  const t = iso ? Date.parse(iso) : NaN;
+  return Number.isFinite(t) ? t : null;
+};
+const maxOf = (...v: (number | null)[]) => Math.max(...v.map((x) => x ?? -Infinity));
 const message = (err: unknown) => (err instanceof Error ? err.message : String(err));
 
-/** Rebuild every person's rows from their document, and drop people who left. */
-export async function reconcile(deps: SchedulerDeps): Promise<void> {
-  const ids = await deps.userIds();
-  for (const uid of ids) {
-    try {
-      const snapshotAt = Date.now();
-      await deps.index.sync(uid, rowsFor(uid, await deps.loadUser(uid)), snapshotAt);
-    } catch (err) {
-      // One person's damaged data must not stop everyone else's workflows. Try them again next tick.
-      markDirty(uid);
-      console.error(`[automations] couldn't index ${uid}'s workflows:`, message(err));
+export function createScheduler(deps: SchedulerDeps, clock: Clock) {
+  const entries = new Map<string, Entry>();
+  const stuck = new Map<string, { at: number; handle: unknown }>();
+  const firing = new Set<string>();
+  const inFlight = new Set<Promise<unknown>>();
+  let refresh: unknown;
+  let started = false;
+  const key = (uid: string, wf: string) => `${uid}\u0000${wf}`;
+
+  /** Run async work from a timer, keeping track of it (tests wait for it with idle()). */
+  function track<T>(p: Promise<T>): Promise<T> {
+    inFlight.add(p);
+    void p.finally(() => inFlight.delete(p)).catch(() => {});
+    return p;
+  }
+
+  const nextFor = (p: Plan) => nextOccurrence(p.trigger, maxOf(p.savedAt, p.last, p.handled), p.timeZone);
+
+  function armMain(k: string) {
+    const e = entries.get(k);
+    if (!e) return;
+    if (e.main !== undefined) clock.clearTimeout(e.main);
+    e.mainAt = nextFor(e.plan);
+    const wait = Math.min(Math.max(0, e.mainAt - clock.now()), MAX_TIMER_MS);
+    e.main = clock.setTimeout(() => void track(wake(k)), wait);
+  }
+
+  function dropEntry(k: string) {
+    const e = entries.get(k);
+    if (!e) return;
+    if (e.main !== undefined) clock.clearTimeout(e.main);
+    if (e.retry) clock.clearTimeout(e.retry.handle);
+    entries.delete(k);
+  }
+
+  function scheduleStuckCheck(uid: string, at: number) {
+    const old = stuck.get(uid);
+    if (old && old.at <= at) return; // an earlier check already covers it
+    if (old) clock.clearTimeout(old.handle);
+    const handle = clock.setTimeout(() => void track(checkStuck(uid)), Math.max(0, at - clock.now()));
+    stuck.set(uid, { at, handle });
+  }
+
+  /** (Re)plan one person's timers from their data. Pure bookkeeping: reads nothing. */
+  function planUser(uid: string, data: { workflows: Workflow[]; runs: WorkflowRun[] }, minStuckWait = 30_000) {
+    const now = clock.now();
+    const seen = new Set<string>();
+    for (const wf of data.workflows) {
+      const k = key(uid, wf.id);
+      if (!wf.enabled || wf.trigger.kind === "manual" || !wf.steps.length) {
+        dropEntry(k); // off, manual or empty: no timers, and no pending retry either
+        continue;
+      }
+      seen.add(k);
+      const old = entries.get(k);
+      const plan: Plan = {
+        uid,
+        workflowId: wf.id,
+        name: wf.name,
+        trigger: wf.trigger as Schedule,
+        timeZone: timeZoneOf(wf),
+        savedAt: ms(wf.updatedAt) ?? 0,
+        last: ms(wf.lastScheduledFor),
+        handled: old?.plan.handled ?? null,
+      };
+      if (old) old.plan = plan;
+      else entries.set(k, { plan, mainAt: 0 });
+      if (!firing.has(k)) armMain(k); // a firing re-arms when it's done
+    }
+    for (const k of [...entries.keys()]) if (k.startsWith(`${uid}\u0000`) && !seen.has(k)) dropEntry(k);
+
+    // Runs marked "running" that no live process here is working on: check them once they
+    // could count as stuck (the old server may still be finishing them during a deploy).
+    for (const run of data.runs) {
+      if (run.status !== "running" || deps.isRunActive(run.id)) continue;
+      const since = ms(run.steps[run.cursor]?.startedAt) ?? ms(run.startedAt) ?? now;
+      scheduleStuckCheck(uid, Math.max(since + STUCK_CHECK_MS, now + minStuckWait));
     }
   }
-  await deps.index.keepOnly(ids);
+
+  async function wake(k: string) {
+    const e = entries.get(k);
+    if (!e) return;
+    if (clock.now() < e.mainAt) return armMain(k); // a long wait in hops: not time yet
+    await fire(k, "main");
+  }
+
+  /** Start the due slot of one workflow. Returns the workflow's name if a run started. */
+  async function fire(k: string, kind: "main" | "retry"): Promise<string | null> {
+    const e = entries.get(k);
+    if (!e || firing.has(k)) return null;
+    const now = clock.now();
+    const p = e.plan;
+    let slot: number | null;
+    if (kind === "retry") {
+      slot = e.retry?.slot ?? null;
+      e.retry = undefined;
+      if (slot === null || (p.last !== null && p.last >= slot)) return null; // done meanwhile
+    } else {
+      slot = dueSlot(p.trigger, { now, timeZone: p.timeZone, savedAt: p.savedAt, lastScheduledFor: maxOf(p.last, p.handled) === -Infinity ? undefined : maxOf(p.last, p.handled) });
+      if (slot === null) {
+        armMain(k);
+        return null;
+      }
+    }
+    firing.add(k);
+    let name: string | null = null;
+    try {
+      const result = await deps.startScheduled(p.uid, p.workflowId, slot);
+      // Started, already started, or nothing to run: either way this slot is dealt with.
+      const cur = entries.get(k);
+      if (cur) {
+        cur.plan.last = maxOf(cur.plan.last, slot);
+        if (cur.retry) {
+          clock.clearTimeout(cur.retry.handle);
+          cur.retry = undefined;
+        }
+      }
+      if (result.status === "started") {
+        name = result.run.workflowName;
+        console.log(`[automations] started "${name}" (${p.uid}) for its ${new Date(slot).toISOString()} slot`);
+      }
+    } catch (err) {
+      const cur = entries.get(k);
+      if (kind === "main" && cur) {
+        // Try once more in 30 minutes; meanwhile the main timer moves on to the next slot.
+        cur.plan.handled = maxOf(cur.plan.handled, slot);
+        const at = clock.now() + RETRY_AFTER_MS;
+        cur.retry = { slot, at, handle: clock.setTimeout(() => void track(fire(k, "retry")), RETRY_AFTER_MS) };
+        console.error(`[automations] couldn't start ${p.workflowId} (${p.uid}); trying again at ${new Date(at).toISOString()}:`, message(err));
+      } else {
+        if (cur) cur.plan.handled = maxOf(cur.plan.handled, slot);
+        console.error(`[automations] couldn't start ${p.workflowId} (${p.uid}) on the retry either; waiting for its next slot:`, message(err));
+      }
+    } finally {
+      firing.delete(k);
+      armMain(k);
+    }
+    return name;
+  }
+
+  async function checkStuck(uid: string) {
+    stuck.delete(uid);
+    try {
+      await deps.recover(uid, clock.now());
+      // Runs that weren't stuck yet (another server's, say) get a later check from here.
+      planUser(uid, await deps.loadUser(uid), LOAD_RETRY_MS);
+    } catch (err) {
+      console.error(`[automations] couldn't check ${uid}'s runs; trying again later:`, message(err));
+      scheduleStuckCheck(uid, clock.now() + LOAD_RETRY_MS);
+    }
+  }
+
+  async function loadOne(uid: string) {
+    try {
+      planUser(uid, await deps.loadUser(uid));
+    } catch (err) {
+      // One person's damaged data must not stop everyone else's workflows.
+      console.error(`[automations] couldn't read ${uid}'s workflows; trying again later:`, message(err));
+      clock.setTimeout(() => void track(loadOne(uid)), LOAD_RETRY_MS);
+    }
+  }
+
+  /** Read everyone once and plan their timers. */
+  async function loadAll() {
+    let ids: string[];
+    try {
+      ids = await deps.userIds();
+    } catch (err) {
+      console.error("[automations] couldn't list people; trying again in a minute:", message(err));
+      clock.setTimeout(() => void track(loadAll()), MIN);
+      return;
+    }
+    for (const uid of ids) await loadOne(uid);
+    // People who left: no more timers.
+    const keep = new Set(ids);
+    for (const [k, e] of [...entries]) if (!keep.has(e.plan.uid)) dropEntry(k);
+  }
+
+  function scheduleRefresh() {
+    refresh = clock.setTimeout(() => {
+      void track(loadAll());
+      scheduleRefresh();
+    }, REFRESH_MS);
+  }
+
+  return {
+    /** Read everyone, plan timers, catch up on missed slots, and follow saves from now on. */
+    async start() {
+      if (started) return;
+      started = true;
+      setScheduleListener({
+        saved: (uid, data) => planUser(uid, data),
+        runCrashed: (uid) => scheduleStuckCheck(uid, clock.now() + STUCK_CHECK_MS),
+      });
+      await track(loadAll());
+      scheduleRefresh();
+    },
+
+    /** The pinger's check: fire anything overdue (the process was paused). Reads nothing otherwise. */
+    async tick(): Promise<{ started: string[] }> {
+      const now = clock.now();
+      const names: string[] = [];
+      for (const [k, e] of [...entries]) {
+        if (e.retry && e.retry.at <= now - OVERDUE_MS) {
+          clock.clearTimeout(e.retry.handle);
+          const name = await track(fire(k, "retry"));
+          if (name) names.push(name);
+        }
+        if (e.mainAt <= now - OVERDUE_MS && !firing.has(k)) {
+          const name = await track(fire(k, "main"));
+          if (name) names.push(name);
+        }
+      }
+      for (const [uid, s] of [...stuck]) {
+        if (s.at <= now - OVERDUE_MS) {
+          clock.clearTimeout(s.handle);
+          await track(checkStuck(uid));
+        }
+      }
+      return { started: names };
+    },
+
+    stop() {
+      for (const k of [...entries.keys()]) dropEntry(k);
+      for (const s of stuck.values()) clock.clearTimeout(s.handle);
+      stuck.clear();
+      if (refresh !== undefined) clock.clearTimeout(refresh);
+      started = false;
+      setScheduleListener(null);
+    },
+
+    /** Wait until no timer work is in progress (tests). */
+    async idle() {
+      while (inFlight.size) await Promise.allSettled([...inFlight]);
+    },
+
+    /** What's planned (tests, diagnostics). */
+    planned() {
+      return [...entries.values()].map((e) => ({ uid: e.plan.uid, workflowId: e.plan.workflowId, at: e.mainAt, retryAt: e.retry?.at ?? null }));
+    },
+    stuckChecks() {
+      return [...stuck].map(([uid, s]) => ({ uid, at: s.at }));
+    },
+    get running() {
+      return started;
+    },
+  };
 }
 
-/** One schedule slot of one workflow: claim it, start it, then record it as done. */
-async function runDue(deps: SchedulerDeps, row: Awaited<ReturnType<ScheduleIndex["due"]>>[number], now: number): Promise<string | null> {
-  const { index } = deps;
-  if (row.trigger.kind === "manual") return null;
-  const slot = dueSlot(row.trigger, { now, timeZone: row.timezone, savedAt: row.savedAt, lastScheduledFor: row.lastScheduledFor ?? undefined });
-  if (slot === null) {
-    // The row's next_run_at was out of date (e.g. a stale sync): just correct it.
-    await index.settle(row.userId, row.workflowId, null, undefined, now);
-    return null;
-  }
-  const claim = await index.claim(row.userId, row.workflowId, slot, now);
-  if (!claim) return null; // another tick or server has it, or it's already done
-  if (claim.attempts > MAX_CLAIM_ATTEMPTS) {
-    console.error(`[automations] giving up on ${row.workflowId} (${row.userId}) for its ${new Date(slot).toISOString()} slot after ${MAX_CLAIM_ATTEMPTS} failed starts`);
-    await index.settle(row.userId, row.workflowId, slot, claim, now);
-    return null;
-  }
-  let result: ScheduledStart;
-  try {
-    result = await deps.startScheduled(row.userId, row.workflowId, slot);
-  } catch (err) {
-    // Leave the claim: when it runs out (CLAIM_TTL_MS) the slot is tried again, up to MAX_CLAIM_ATTEMPTS.
-    console.error(`[automations] couldn't start ${row.workflowId} (${row.userId}), will retry:`, message(err));
-    return null;
-  }
-  // The document now says this slot is handled (or that there's nothing to run): mark it done here.
-  // If this fails, the claim runs out and the retry finds the run already started ("already").
-  await index.settle(row.userId, row.workflowId, slot, claim, now);
-  if (result.status !== "started") return null;
-  console.log(`[automations] started "${result.run.workflowName}" (${row.userId}) for its ${new Date(slot).toISOString()} slot`);
-  return result.run.workflowName;
+export type Scheduler = ReturnType<typeof createScheduler>;
+
+/* ── The server's scheduler ────────────────────────────── */
+
+const realClock: Clock = {
+  now: () => Date.now(),
+  setTimeout: (fn, wait) => {
+    const t = setTimeout(fn, wait);
+    t.unref?.(); // never keep the process alive just for this
+    return t;
+  },
+  clearTimeout: (h) => clearTimeout(h as ReturnType<typeof setTimeout>),
+};
+
+// On globalThis so a dev hot-reload (or a second copy of this module) never starts a second one.
+const g = globalThis as unknown as { __offerloopScheduler?: { scheduler?: Scheduler; startedAt?: string; lastTickAt?: string; stats?: ReturnType<typeof setInterval> } };
+const state = (g.__offerloopScheduler ??= {});
+
+function server(): Scheduler {
+  return (state.scheduler ??= createScheduler(
+    { userIds: allUserIds, loadUser: readStore, startScheduled: startScheduledRun, recover: recoverStuckRuns, isRunActive },
+    realClock,
+  ));
 }
 
-/** One tick, without the "already ticking" guard (tests run two at once on purpose). */
-export async function runTick(deps: SchedulerDeps, now: number, { reconcileNow = false } = {}): Promise<{ started: string[]; reconciled: boolean }> {
-  const started: string[] = [];
-  let reconciled = false;
-  if (reconcileNow) {
-    try {
-      await reconcile(deps);
-      reconciled = true;
-    } catch (err) {
-      console.error("[automations] couldn't rebuild the schedule index (will retry next tick):", message(err));
-    }
-  }
-  for (const uid of takeDirty()) {
-    try {
-      await deps.index.sync(uid, rowsFor(uid, await deps.loadUser(uid)), Date.now());
-    } catch (err) {
-      markDirty(uid);
-      console.error(`[automations] still couldn't index ${uid}'s workflows:`, message(err));
-    }
-  }
-  try {
-    for (const uid of await deps.index.stuckUsers(now - STUCK_AFTER_MS)) {
-      await deps.recover(uid, now).catch((err) => console.error("[automations] couldn't check for stuck runs:", message(err)));
-    }
-  } catch (err) {
-    console.error("[automations] couldn't look for stuck runs:", message(err));
-  }
-  let due: Awaited<ReturnType<ScheduleIndex["due"]>> = [];
-  try {
-    due = await deps.index.due(now, DUE_BATCH);
-  } catch (err) {
-    console.error("[automations] couldn't read the schedule index:", message(err));
-  }
-  for (const row of due) {
-    try {
-      const name = await runDue(deps, row, now);
-      if (name) started.push(name);
-    } catch (err) {
-      console.error(`[automations] tick for ${row.userId} failed:`, message(err));
-    }
-  }
-  return { started, reconciled };
+export function startScheduler() {
+  if (state.startedAt) return;
+  state.startedAt = new Date().toISOString();
+  void server()
+    .start()
+    .catch((err) => console.error("[automations] scheduler failed to start:", message(err)));
+  // Once an hour: how much document data this server read, to see the database use.
+  let since = Date.now();
+  state.stats = setInterval(() => {
+    const { reads, bytes } = takeReadStats();
+    console.log(`[db] last ${Math.round((Date.now() - since) / MIN)} min: ${reads} document reads, ${Math.round(bytes / 1024)} KB`);
+    since = Date.now();
+  }, STATS_MS);
+  state.stats.unref?.();
+  console.log("[automations] scheduler started (timers at each workflow's time; no polling)");
 }
 
-/** Start every workflow that is due. Safe to call as often as you like. */
-export async function tick(now = Date.now()): Promise<{ started: string[] }> {
-  if (state.ticking) return { started: [] };
-  state.ticking = true;
+/** For the outside pinger: make sure the scheduler runs, and fire anything overdue. */
+export async function tick(): Promise<{ started: string[] }> {
+  if (!state.startedAt) startScheduler();
   try {
-    const reconcileNow = !state.reconciledAt || now - state.reconciledAt >= RECONCILE_MS;
-    const { started, reconciled } = await runTick(realDeps(), now, { reconcileNow });
-    if (reconciled) state.reconciledAt = now; // a failed rebuild is tried again on the next tick
-    logStats(now);
-    return { started };
+    return await server().tick();
   } catch (err) {
     console.error("[automations] tick failed:", message(err));
     return { started: [] };
   } finally {
-    state.ticking = false;
     state.lastTickAt = new Date().toISOString();
   }
 }
 
-/** Once an hour: how much document data this server read, to see the database use. */
-function logStats(now: number) {
-  state.statsAt ??= now;
-  if (now - state.statsAt < STATS_MS) return;
-  const { reads, bytes } = takeReadStats();
-  console.log(`[db] last ${Math.round((now - state.statsAt) / 60_000)} min: ${reads} document reads, ${Math.round(bytes / 1024)} KB`);
-  state.statsAt = now;
-}
-
-export function startScheduler() {
-  if (state.timer) return;
-  state.startedAt = new Date().toISOString();
-  state.timer = setInterval(() => void tick(), TICK_MS);
-  state.timer.unref?.(); // never keep the process alive just for this
-  // Build the index, catch up on missed slots and pick up runs a restart cut off straight away.
-  void tick();
-  console.log("[automations] scheduler started (checks every 30s)");
-}
-
-export const schedulerStatus = () => ({ running: Boolean(state.timer), startedAt: state.startedAt ?? null, lastTickAt: state.lastTickAt ?? null });
+export const schedulerStatus = () => ({ running: Boolean(state.startedAt), startedAt: state.startedAt ?? null, lastTickAt: state.lastTickAt ?? null });

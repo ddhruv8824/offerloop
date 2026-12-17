@@ -17,7 +17,8 @@ import { bandPosition, recommendAsk, type MarketRange } from "@/lib/salary";
 import { ImportError, importJob } from "../jobs/import";
 import { salaryMarket } from "../jobs/market";
 import { searchJobs } from "../jobs/search";
-import { indexSet, readStore, updateStore, type StoreData } from "../store";
+import { indexSet, readStore, updateStore, updateStoreAtomic, type StoreData } from "../store";
+import { runCrashed } from "./schedule-events";
 import { configuredSite } from "../public-url";
 
 interface StepOutcome {
@@ -555,7 +556,15 @@ function notifyWaiting(uid: string, creds: SignalCreds, run: WorkflowRun, links?
   })().catch((err) => console.error("[signal] approval message failed:", err));
 }
 
-const background = (uid: string, runId: string) => void advance(uid, runId).catch((err) => console.error("[automations] run crashed:", err));
+const background = (uid: string, runId: string) =>
+  void advance(uid, runId).catch((err) => {
+    console.error("[automations] run crashed:", err);
+    // It may be left "running": have the scheduler check it for being stuck later.
+    runCrashed(uid);
+  });
+
+/** Is this process working on that run right now? */
+export const isRunActive = (runId: string) => activeRuns.has(runId);
 
 /** Add a new run of this workflow to the data (inside updateStore). */
 function addRun(data: StoreData, workflowId: string, startedBy: WorkflowRun["startedBy"], input: { jobUrl?: string }): WorkflowRun {
@@ -611,7 +620,8 @@ export function addScheduledRun(data: StoreData, workflowId: string, slot: numbe
 }
 
 export async function startScheduledRun(uid: string, workflowId: string, slot: number): Promise<ScheduledStart> {
-  const result = await updateStore(uid, (data) => addScheduledRun(data, workflowId, slot));
+  // Atomic across server processes: during a deploy only one server can record this slot.
+  const result = await updateStoreAtomic(uid, (data) => addScheduledRun(data, workflowId, slot));
   if (result.status === "started") background(uid, result.run.id);
   return result;
 }
