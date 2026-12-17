@@ -163,3 +163,17 @@ model WorkflowRun {
   @@map("workflow_runs")
   @@schema("platform")
 }
+
+/// One-time data steps (copying data in from offerloop_kv) and whether they've run. The server
+/// runs any step not finished yet when it starts; a row with finished_at null is one in progress
+/// (or cut off: it's taken over after 10 minutes).
+model DataMigration {
+  name       String    @id
+  startedAt  DateTime  @map("started_at") @db.Timestamptz(3)
+  finishedAt DateTime? @map("finished_at") @db.Timestamptz(3)
+  /// What it did, e.g. "workflow runs: 12 found, 12 copied".
+  summary    String?
+
+  @@map("data_migrations")
+  @@schema("platform")
+}

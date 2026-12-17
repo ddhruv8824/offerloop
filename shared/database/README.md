@@ -50,8 +50,14 @@ The Docker image runs `prisma migrate deploy` before starting the server wheneve
 is set. If a migration fails, the new server doesn't start, and Render keeps the old one running. Use
 Supabase's **Session pooler** string: the direct connection is IPv6-only and fails from Render.
 
-After a deploy that adds tables for existing data, copy that data in once (safe to repeat,
-and it never deletes anything from `offerloop_kv`):
+Copying existing data from `offerloop_kv` into new tables happens by itself: on start, the server
+runs each step in `apps/platform/src/lib/server/data-migrations.ts` that hasn't finished yet,
+before it serves anything. The table `platform.data_migrations` records each finished step, so a
+step runs once. Two servers starting together can't both run it. A step that fails is logged
+(`[data] …`) and tried again on the next start. Nothing is ever deleted from `offerloop_kv`, and
+a person's damaged document is skipped and named in the log.
+
+To run the copy by hand (safe to repeat):
 
 ```bash
 cd apps/platform
