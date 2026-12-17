@@ -61,3 +61,34 @@ test("namespaces keep features apart in one database", { skip: !dbUrl }, async (
   assert.equal(await b.get("k"), null);
   assert.equal(await a.get("k"), "from a");
 });
+
+for (const [name, make] of backends) {
+  test(`${name}: update reads, changes and writes in one step`, async () => {
+    const s = make();
+    const made = await s.update<{ n: number }, string>("u/new", (cur) => ({ value: { n: (cur?.n ?? 0) + 1 }, result: "made" }));
+    assert.equal(made, "made");
+    assert.deepEqual(await s.get("u/new"), { n: 1 });
+  });
+
+  test(`${name}: concurrent updates never lose a change`, async () => {
+    const s = make();
+    await s.set("u/count", { n: 0 });
+    // On the database these race for real (no in-process queue there): the xmin check retries the losers.
+    await Promise.all(
+      Array.from({ length: 8 }, () =>
+        s.update<{ n: number }, void>("u/count", async (cur) => {
+          await new Promise((r) => setTimeout(r, 5));
+          return { value: { n: (cur?.n ?? 0) + 1 }, result: undefined };
+        }),
+      ),
+    );
+    assert.deepEqual(await s.get("u/count"), { n: 8 });
+  });
+
+  test(`${name}: an update that throws writes nothing`, async () => {
+    const s = make();
+    await s.set("u/keep", { n: 1 });
+    await assert.rejects(s.update("u/keep", () => { throw new Error("no"); }), /no/);
+    assert.deepEqual(await s.get("u/keep"), { n: 1 });
+  });
+}

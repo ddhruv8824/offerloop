@@ -28,6 +28,13 @@ export interface Storage {
   list<T>(prefix: string): Promise<Array<Entry<T>>>;
   /** The keys `list` would return, without loading the values. */
   keys(prefix: string): Promise<string[]>;
+  /**
+   * Read, change and write `key` as one step: the write only lands if nobody else wrote the
+   * key since it was read; otherwise it reads again and calls `change` again (so `change`
+   * must only depend on what it's given). In Postgres this holds across server processes
+   * (e.g. the old and new server during a deploy); with files, within this process.
+   */
+  update<T, R>(key: string, change: (current: T | null) => Promise<{ value: unknown; result: R }> | { value: unknown; result: R }): Promise<R>;
 }
 
 export interface StorageOptions {
@@ -116,8 +123,24 @@ export function fileStorage(root: string): Storage {
       }
       return entries;
     },
+
+    async update(key, change) {
+      // One process uses the files, so queueing per key is enough.
+      const run = (fileQueues.get(key) ?? Promise.resolve()).then(async () => {
+        const { value, result } = await change(await this.get(key));
+        await this.set(key, value);
+        return result;
+      });
+      fileQueues.set(
+        key,
+        run.catch(() => undefined),
+      );
+      return run;
+    },
   };
 }
+
+const fileQueues = ((globalThis as unknown as { __offerloopFileQueues?: Map<string, Promise<unknown>> }).__offerloopFileQueues ??= new Map());
 
 // ── Postgres ──────────────────────────────────────────────────────────────────
 
@@ -173,6 +196,7 @@ export function databaseStorage(url: string, namespace: string): Storage {
     async get<T>(key: string) {
       const sql = await db();
       const rows = await sql<{ value: string }[]>`select value from offerloop_kv where key = ${full(key)}`;
+      countRead(rows.length ? rows[0].value.length : 0);
       return rows.length ? (JSON.parse(rows[0].value) as T) : null;
     },
 
@@ -205,12 +229,46 @@ export function databaseStorage(url: string, namespace: string): Storage {
       const start = namespace + prefix;
       const rows = await sql<{ key: string; value: string }[]>`
         select key, value from offerloop_kv where key like ${likePrefix(start)} escape '\\'`;
+      for (const r of rows as Iterable<{ value: string }>) countRead(r.value.length);
       return Array.from(rows as Iterable<{ key: string; value: string }>)
         .map((r) => ({ key: r.key.slice(namespace.length), value: r.value }))
         .filter((r) => !r.key.slice(prefix.length).includes("/")) // direct children only
         .map((r) => ({ key: r.key, value: JSON.parse(r.value) as T }));
     },
+
+    async update(key, change) {
+      const sql = await db();
+      const k = full(key);
+      // Optimistic: remember the row version (xmin changes on every write) and only write if
+      // it's unchanged. Two servers changing the same key: one wins, the other tries again.
+      for (let attempt = 0; attempt < 10; attempt++) {
+        const rows = await sql<{ value: string; v: string }[]>`select value, xmin::text as v from offerloop_kv where key = ${k}`;
+        countRead(rows.length ? rows[0].value.length : 0);
+        const { value, result } = await change(rows.length ? JSON.parse(rows[0].value) : null);
+        const text = JSON.stringify(value);
+        const written = rows.length
+          ? await sql`update offerloop_kv set value = ${text}, updated_at = now() where key = ${k} and xmin::text = ${rows[0].v} returning 1`
+          : await sql`insert into offerloop_kv (key, value) values (${k}, ${text}) on conflict (key) do nothing returning 1`;
+        if (written.length) return result;
+      }
+      throw new Error(`storage: ${key} kept changing; gave up after 10 tries`);
+    },
   };
+}
+
+// How much document data this process has read from offerloop_kv, to measure database use.
+const stats = ((globalThis as unknown as { __offerloopReadStats?: { reads: number; bytes: number } }).__offerloopReadStats ??= { reads: 0, bytes: 0 });
+function countRead(bytes: number) {
+  stats.reads += 1;
+  stats.bytes += bytes;
+}
+
+/** Documents read from offerloop_kv (and their size in characters) since the last call. */
+export function takeReadStats(): { reads: number; bytes: number } {
+  const taken = { ...stats };
+  stats.reads = 0;
+  stats.bytes = 0;
+  return taken;
 }
 
 /** Close database connections (tests, scripts). */

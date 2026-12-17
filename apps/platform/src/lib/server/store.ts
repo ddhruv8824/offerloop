@@ -11,6 +11,7 @@
 // `uid` is the person's account id ("local" on a one-person install).
 import path from "node:path";
 import { openStorage } from "@offerloop/storage";
+import { storeSaved } from "./automations/schedule-events";
 import { trimQueue, type ApplyItem } from "@/lib/apply-queue";
 import type { SearchProfile } from "@/lib/jobs";
 import type { LearnItem } from "@/lib/learn";
@@ -91,26 +92,43 @@ const empty = (): StoreData => ({ workflows: [], runs: [], seenJobs: {}, applyQu
 // On a one-person install, the data from before accounts moves to the local user on first use.
 let localAdopted: Promise<void> | null = null;
 
-async function load(uid: string): Promise<StoreData> {
+async function adoptLocal(uid: string) {
   if (uid === "local") {
     localAdopted ??= import("./legacy").then((m) => m.adoptLegacyData("local"));
     await localAdopted;
   }
+}
+
+/** A saved document as StoreData (older documents may still carry the shared market fields). */
+function fromSaved(saved: (Partial<StoreData> & Partial<MarketData>) | null): StoreData {
+  const { salaryObservations: _s, marketScans: _m, ...mine } = saved ?? {};
+  return { ...empty(), ...mine };
+}
+
+const damaged = (err: unknown) =>
+  // Damaged data must not be silently replaced by an empty store.
+  new Error(`Couldn't read the automations data: ${err instanceof Error ? err.message : err}`, { cause: err });
+
+async function load(uid: string): Promise<StoreData> {
+  await adoptLocal(uid);
   try {
-    const saved = await platformStorage().get<Partial<StoreData> & Partial<MarketData>>(userKey(uid, "automations"));
-    const { salaryObservations: _s, marketScans: _m, ...mine } = saved ?? {};
-    return { ...empty(), ...mine };
+    return fromSaved(await platformStorage().get<Partial<StoreData> & Partial<MarketData>>(userKey(uid, "automations")));
   } catch (err) {
-    // Damaged data must not be silently replaced by an empty store.
-    throw new Error(`Couldn't read the automations data: ${err instanceof Error ? err.message : err}`, { cause: err });
+    throw damaged(err);
   }
 }
 
-async function save(uid: string, data: StoreData) {
+function trim(data: StoreData) {
   data.runs = data.runs.slice(0, MAX_RUNS);
   data.applyQueue = trimQueue(data.applyQueue);
   for (const id of Object.keys(data.seenJobs)) data.seenJobs[id] = data.seenJobs[id].slice(-MAX_SEEN);
+}
+
+async function save(uid: string, data: StoreData) {
+  trim(data);
   await platformStorage().set(userKey(uid, "automations"), data);
+  // Let the scheduler re-plan this person's timers from what was just saved (no extra read).
+  storeSaved(uid, data);
 }
 
 /** Read one person's data. */
@@ -127,6 +145,34 @@ export function updateStore<T>(uid: string, change: (data: StoreData) => T | Pro
     const data = await load(uid);
     const result = await change(data);
     await save(uid, data);
+    return result;
+  });
+}
+
+/**
+ * Like updateStore, but the write only lands if no other server process wrote this person's
+ * data since it was read (else it reads again and re-applies `change`, so `change` must only
+ * depend on the data it's given). Used where two servers acting at once would be wrong, e.g.
+ * both starting the same scheduled slot while Render runs the old and new server side by side.
+ */
+export function updateStoreAtomic<T>(uid: string, change: (data: StoreData) => T | Promise<T>): Promise<T> {
+  return serialized(`user:${uid}`, async () => {
+    await adoptLocal(uid);
+    const written: { data?: StoreData } = {};
+    let result: T;
+    try {
+      result = await platformStorage().update<Partial<StoreData> & Partial<MarketData>, T>(userKey(uid, "automations"), async (current) => {
+      const data = fromSaved(current);
+      const out = await change(data);
+      trim(data);
+      written.data = data;
+      return { value: data, result: out };
+      });
+    } catch (err) {
+      if (err instanceof SyntaxError) throw damaged(err);
+      throw err;
+    }
+    if (written.data) storeSaved(uid, written.data);
     return result;
   });
 }
