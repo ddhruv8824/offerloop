@@ -41,3 +41,58 @@ model SalaryObservation {
   @@map("salary_observations")
   @@schema("platform")
 }
+
+enum ApplyStatus {
+  queued          // waiting for the job agent
+  in_progress     // the agent took it
+  applied
+  already_applied
+  needs_input     // Hirist wants answers: finish it on Hirist
+  skipped         // not a one-click Hirist job
+  failed
+  removed         // taken back by the user before the agent got to it
+
+  @@map("apply_status")
+  @@schema("platform")
+}
+
+/// Approved Hirist jobs waiting for (or done by) the job agent on the user's PC. Claiming,
+/// reporting and the 15-a-day limit run in transactions holding a per-user lock (see the
+/// platform's apply-queue repository). Kept: everything active, plus the newest finished ones
+/// up to 300 per user.
+///
+/// Also in the migration SQL (Prisma can't express it): one active-or-done item per Hirist job
+/// per user — a failed or removed one may be queued again:
+///   UNIQUE (user_id, hirist_id) WHERE status NOT IN ('failed', 'removed')
+model ApplyQueueItem {
+  id              String      @id
+  /// Insertion order: claims go oldest first, lists newest first.
+  seq             BigInt      @unique @default(autoincrement())
+  userId          String      @map("user_id")
+  /// The run that approved it. Set to null when that run is trimmed away (FK added with workflow_runs).
+  runId           String?     @map("run_id")
+  /// Offerloop's job id, e.g. "Hirist:1671060".
+  jobId           String      @map("job_id")
+  hiristId        String      @map("hirist_id")
+  title           String
+  company         String
+  location        String?
+  url             String
+  workflowName    String      @map("workflow_name")
+  status          ApplyStatus
+  message         String?
+  /// The resume tailored to this job (a Resume Studio version id).
+  resumeVersionId String?     @map("resume_version_id")
+  /// The browser has put the result on the Tracker.
+  trackerSynced   Boolean?    @map("tracker_synced")
+  queuedAt        DateTime    @map("queued_at") @db.Timestamptz(3)
+  updatedAt       DateTime    @map("updated_at") @db.Timestamptz(3)
+  /// When the agent took it: counts towards the daily limit.
+  claimedAt       DateTime?   @map("claimed_at") @db.Timestamptz(3)
+
+  @@index([userId, status, queuedAt])
+  @@index([userId, claimedAt])
+  @@index([userId, updatedAt(sort: Desc)])
+  @@map("apply_queue")
+  @@schema("platform")
+}

@@ -13,7 +13,6 @@
 import path from "node:path";
 import { openStorage } from "@offerloop/storage";
 import { storeSaved } from "./automations/schedule-events";
-import { trimQueue, type ApplyItem } from "@/lib/apply-queue";
 import type { SearchProfile } from "@/lib/jobs";
 import type { LearnItem } from "@/lib/learn";
 import type { Workflow, WorkflowRun } from "@/lib/workflow-defs";
@@ -27,8 +26,6 @@ export interface StoreData {
   runs: WorkflowRun[];
   /** Per workflow: job ids already reported, so a daily run only shows what's new. */
   seenJobs: Record<string, string[]>;
-  /** Approved Hirist jobs waiting for (or done by) the job agent on the user's PC. */
-  applyQueue: ApplyItem[];
   /** Tools the approved jobs ask for that aren't on the profile yet (see lib/learn.ts). */
   learning: LearnItem[];
   /** Signal alerts: CallMeBot account id and key (the key encrypted, see secret-box.ts). */
@@ -83,7 +80,7 @@ function serialized<T>(key: string, work: () => Promise<T>): Promise<T> {
 
 /* ── One person's automations ─────────────────────────── */
 
-const empty = (): StoreData => ({ workflows: [], runs: [], seenJobs: {}, applyQueue: [], learning: [], approvalLinks: [] });
+const empty = (): StoreData => ({ workflows: [], runs: [], seenJobs: {}, learning: [], approvalLinks: [] });
 
 // On a one-person install, the data from before accounts moves to the local user on first use.
 let localAdopted: Promise<void> | null = null;
@@ -98,7 +95,11 @@ async function adoptLocal(uid: string) {
 /** Fields older documents may still carry, from before the shared market document. */
 type OldFields = { salaryObservations?: unknown; marketScans?: unknown };
 
-/** A saved document as StoreData (older documents may still carry the shared market fields). */
+/**
+ * A saved document as StoreData (older documents may still carry the shared market fields).
+ * Data that has moved to a table (the apply queue) stays in the document as it was, untouched
+ * and unread, until it's removed on purpose — see scripts/copy-kv-to-tables.ts.
+ */
 function fromSaved(saved: (Partial<StoreData> & OldFields) | null): StoreData {
   const { salaryObservations: _s, marketScans: _m, ...mine } = saved ?? {};
   return { ...empty(), ...mine };
@@ -119,7 +120,6 @@ async function load(uid: string): Promise<StoreData> {
 
 function trim(data: StoreData) {
   data.runs = data.runs.slice(0, MAX_RUNS);
-  data.applyQueue = trimQueue(data.applyQueue);
   for (const id of Object.keys(data.seenJobs)) data.seenJobs[id] = data.seenJobs[id].slice(-MAX_SEEN);
 }
 

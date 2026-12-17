@@ -5,7 +5,7 @@
 // queue, so progress checks never wait behind a 10-second job search) → record the result.
 import { formatSalary, insightsFor, type JobInsights } from "@/lib/company-info";
 import { scoreJob, type ScoredJob, type SearchProfile } from "@/lib/jobs";
-import { DAILY_APPLY_LIMIT, enqueue, hiristIdOf } from "@/lib/apply-queue";
+import { DAILY_APPLY_LIMIT, hiristIdOf } from "@/lib/apply-queue";
 import { approvalMessage, shortApprovalMessage } from "@/lib/approval-message";
 import { addToLearn } from "@/lib/learn";
 import { LINK_TTL_MS, linkHash, makeApprovalLinks, type MadeLinks } from "@/lib/server/approval-links";
@@ -17,6 +17,7 @@ import { bandPosition, recommendAsk, type MarketRange } from "@/lib/salary";
 import { ImportError, importJob } from "../jobs/import";
 import { salaryMarket } from "../jobs/market";
 import { searchJobs } from "../jobs/search";
+import { enqueueJobs, handledHiristIds, markSynced } from "../repos/apply-queue";
 import { indexSet, readStore, updateStore, updateStoreAtomic, type StoreData } from "../store";
 import { runCrashed } from "./schedule-events";
 import { configuredSite } from "../public-url";
@@ -25,7 +26,7 @@ interface StepOutcome {
   status: "done" | "skipped" | "waiting";
   message: string;
   /** Changes to save with the result (applied inside the store queue). May return the final message. */
-  apply?: (run: WorkflowRun, data: StoreData) => string | void;
+  apply?: (run: WorkflowRun, data: StoreData) => string | void | Promise<string | void>;
 }
 
 interface StepContext {
@@ -206,8 +207,8 @@ async function runStep(step: WorkflowStep, ctx: StepContext): Promise<StepOutcom
       return {
         status: "done",
         message: "Queued for your job agent.",
-        apply: (r, data) => {
-          const result = enqueue(data.applyQueue, queueJobs, { id: r.id, workflowName: r.workflowName }, { max, uid: newUid });
+        apply: async (r, data) => {
+          const result = await enqueueJobs(ctx.uid, queueJobs, { id: r.id, workflowName: r.workflowName }, max);
           const parts: string[] = [];
           if (result.added.length) {
             parts.push(
@@ -220,8 +221,7 @@ async function runStep(step: WorkflowStep, ctx: StepContext): Promise<StepOutcom
           }
           if (result.duplicates.length) {
             // Say where each one already is, so "nothing new" doesn't read as "nothing happened".
-            const where = (job: (typeof result.duplicates)[number]) =>
-              data.applyQueue.find((q) => q.hiristId === hiristIdOf(job) && q.status !== "failed" && q.status !== "removed")?.status;
+            const where = (job: (typeof result.duplicates)[number]) => result.statusOf.get(hiristIdOf(job) ?? "");
             const count = (...statuses: string[]) => result.duplicates.filter((j) => statuses.includes(where(j) ?? "")).length;
             const states = [
               [count("queued", "in_progress"), "still waiting for your PC agent"],
@@ -416,6 +416,8 @@ async function advance(uid: string, runId: string): Promise<void> {
 
 async function advanceSteps(uid: string, runId: string): Promise<void> {
   for (;;) {
+    // Hirist jobs already queued or done, so a search doesn't offer them again.
+    const handled = await handledHiristIds(uid);
     // 1. Claim the next step.
     const claim = await updateStore(uid, (data) => {
       const run = data.runs.find((r) => r.id === runId);
@@ -443,7 +445,7 @@ async function advanceSteps(uid: string, runId: string): Promise<void> {
         run: structuredClone(run),
         profile: data.profile,
         seenJobIds: [...(data.seenJobs[run.workflowId] ?? [])],
-        handledHiristIds: new Set(data.applyQueue.filter((q) => q.status !== "failed" && q.status !== "removed").map((q) => q.hiristId)),
+        handledHiristIds: handled,
       };
       return { step, ctx, cursor: run.cursor };
     });
@@ -465,7 +467,7 @@ async function advanceSteps(uid: string, runId: string): Promise<void> {
 
     // 3. Record the result — unless the run was cancelled or replaced while the step worked.
     let nowWaiting: Waiting | null = null;
-    const more = await updateStore(uid, (data) => {
+    const more = await updateStore(uid, async (data) => {
       const run = data.runs.find((r) => r.id === runId);
       if (!run || run.status !== "running" || run.cursor !== claim.cursor) return false;
       const state = run.steps[run.cursor];
@@ -475,7 +477,7 @@ async function advanceSteps(uid: string, runId: string): Promise<void> {
         finish(run, "failed", state.message);
         return false;
       }
-      const message = outcome.apply?.(run, data);
+      const message = await outcome.apply?.(run, data);
       state.status = outcome.status;
       state.message = typeof message === "string" ? message : outcome.message;
       if (outcome.status === "waiting") {
@@ -664,9 +666,7 @@ export async function markTrackerApplied(uid: string, runId: string): Promise<vo
 
 /** The browser has put these Hirist apply results on the Tracker. */
 export async function markApplySynced(uid: string, itemIds: string[]): Promise<void> {
-  await updateStore(uid, (data) => {
-    for (const item of data.applyQueue) if (itemIds.includes(item.id)) item.trackerSynced = true;
-  });
+  await markSynced(uid, itemIds);
 }
 
 /** Longer than any step may run (STEP_TIME_LIMIT_MS): one "running" this long was cut off. */

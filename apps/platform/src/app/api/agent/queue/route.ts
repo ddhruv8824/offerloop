@@ -1,6 +1,5 @@
-import { claim } from "@/lib/apply-queue";
-import { agentUser, notAgent } from "@/lib/server/agent-auth";
-import { updateStore } from "@/lib/server/store";
+import { agentSeen, agentUser, notAgent } from "@/lib/server/agent-auth";
+import { claimJobs } from "@/lib/server/repos/apply-queue";
 
 export const dynamic = "force-dynamic";
 
@@ -13,14 +12,11 @@ export async function POST(req: Request) {
   if (!uid) return notAgent();
   const body = (await req.json().catch(() => ({}))) as { want?: unknown };
   const want = Math.max(1, Math.min(15, Number(body.want) || 1));
-  const result = await updateStore(uid, (data) => {
-    if (data.agent) data.agent.lastSeenAt = new Date().toISOString();
-    const { items, remainingToday } = claim(data.applyQueue, { want });
-    return {
-      remainingToday,
-      // tailoredResume: GET /api/agent/resume?item=<id> has a PDF tailored to this job.
-      jobs: items.map(({ id, hiristId, title, company, location, url, resumeVersionId }) => ({ id, hiristId, title, company, location, url, tailoredResume: Boolean(resumeVersionId) })),
-    };
+  await agentSeen(uid);
+  const { items, remainingToday } = await claimJobs(uid, want);
+  return Response.json({
+    remainingToday,
+    // tailoredResume: GET /api/agent/resume?item=<id> has a PDF tailored to this job.
+    jobs: items.map(({ id, hiristId, title, company, location, url, resumeVersionId }) => ({ id, hiristId, title, company, location, url, tailoredResume: Boolean(resumeVersionId) })),
   });
-  return Response.json(result);
 }

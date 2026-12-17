@@ -1,5 +1,5 @@
-import { DAILY_APPLY_LIMIT, reclaimStale, startedToday } from "@/lib/apply-queue";
-import { agentUser, notAgent } from "@/lib/server/agent-auth";
+import { agentSeen, agentUser, notAgent } from "@/lib/server/agent-auth";
+import { checkIn } from "@/lib/server/repos/apply-queue";
 import { updateStore } from "@/lib/server/store";
 
 export const dynamic = "force-dynamic";
@@ -8,15 +8,8 @@ export const dynamic = "force-dynamic";
 export async function GET(req: Request) {
   const uid = await agentUser(req);
   if (!uid) return notAgent();
-  const status = await updateStore(uid, (data) => {
-    if (data.agent) data.agent.lastSeenAt = new Date().toISOString();
-    reclaimStale(data.applyQueue);
-    return {
-      queued: data.applyQueue.filter((q) => q.status === "queued").length,
-      remainingToday: Math.max(0, DAILY_APPLY_LIMIT - startedToday(data.applyQueue)),
-      dailyLimit: DAILY_APPLY_LIMIT,
-    };
-  });
+  await agentSeen(uid);
+  const status = await checkIn(uid);
   return Response.json({ ok: true, ...status });
 }
 

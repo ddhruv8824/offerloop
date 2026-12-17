@@ -10,6 +10,8 @@
 import { databaseConfigured } from "@offerloop/database";
 import type { SalaryObservation } from "@/lib/salary";
 import { authMode } from "./auth/config";
+import type { ApplyItem } from "@/lib/apply-queue";
+import { importItems } from "./repos/apply-queue";
 import { recordObservations } from "./repos/salary";
 import { seal } from "./secret-box";
 import { indexSet, platformStorage, type MarketData, type StoreData } from "./store";
@@ -54,7 +56,7 @@ async function migrate(uid: string): Promise<void> {
 
   const { salaryObservations: _o, marketScans: _m, ...mine } = old as StoreData & Partial<LegacyMarket>;
   // Data from older versions may lack newer fields: start from the defaults.
-  const data: StoreData = { workflows: [], runs: [], seenJobs: {}, applyQueue: [], learning: [], approvalLinks: [], ...(mine as Partial<StoreData>) };
+  const data: StoreData = { workflows: [], runs: [], seenJobs: {}, learning: [], approvalLinks: [], ...(mine as Partial<StoreData>) };
 
   // Signal settings that lived in the environment become this person's own (key encrypted).
   if (!data.signal && authMode() === "accounts" && uid !== "local") {
@@ -70,7 +72,12 @@ async function migrate(uid: string): Promise<void> {
   }
 
   const target = `users/${uid}/automations`;
-  if (!(await s.get(target))) await s.set(target, data);
+  if (!(await s.get(target))) {
+    await s.set(target, data);
+    // The apply queue lives in its table now (the old copy stays in the document, unread).
+    const queue = (data as { applyQueue?: ApplyItem[] }).applyQueue;
+    if (queue?.length && databaseConfigured()) await importItems(uid, queue);
+  }
   // Their PC agent keeps working: the key's index entry now points to them.
   if (data.agent?.keyHash) await indexSet("agent-keys", data.agent.keyHash, { uid });
 
