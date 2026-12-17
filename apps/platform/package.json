@@ -7,7 +7,7 @@
     "build": "next build",
     "start": "next start --port 3100",
     "typecheck": "tsc --noEmit",
-    "test": "node --experimental-strip-types --no-warnings --test scripts/email-classifier.test.mjs scripts/jobs.test.mjs scripts/schedule.test.mjs scripts/company-info.test.mjs scripts/salary.test.mjs scripts/skills.test.mjs scripts/resume-facts.test.mjs scripts/apply-queue.test.mjs scripts/learn.test.mjs scripts/approval-message.test.mjs && node --import tsx --no-warnings --test scripts/members.test.mjs && node --import tsx --no-warnings --test --test-concurrency=1 scripts/scheduler.test.mjs scripts/salary-repo.test.mjs scripts/apply-queue-repo.test.mjs scripts/runs-repo.test.mjs scripts/data-migrations.test.mjs"
+    "test": "node --experimental-strip-types --no-warnings --test scripts/email-classifier.test.mjs scripts/jobs.test.mjs scripts/schedule.test.mjs scripts/company-info.test.mjs scripts/salary.test.mjs scripts/skills.test.mjs scripts/resume-facts.test.mjs scripts/apply-queue.test.mjs scripts/learn.test.mjs scripts/approval-message.test.mjs && node --import tsx --no-warnings --test --test-concurrency=1 scripts/members.test.mjs scripts/scheduler.test.mjs scripts/salary-repo.test.mjs scripts/apply-queue-repo.test.mjs scripts/runs-repo.test.mjs scripts/profiles-repo.test.mjs scripts/tracker-repo.test.mjs scripts/workflows-repo.test.mjs scripts/data-migrations.test.mjs"
   },
   "dependencies": {
     "@fontsource/jetbrains-mono": "^5.2.0",

@@ -1,5 +1,7 @@
 // Server only. Who is making this request, for route handlers and server components.
 import { NextResponse } from "next/server";
+import { databaseConfigured } from "@offerloop/database";
+import { ensureLocalUser } from "../repos/users";
 import { authMode, LOCAL_USER } from "./config";
 import { ensureMember, type Member } from "./members";
 import { supabaseServer } from "./supabase";
@@ -31,7 +33,11 @@ export async function currentUser(): Promise<{ id: string; email: string } | nul
 
 /** The signed-in member making this request. Throws AuthError (401 / 403) otherwise. */
 export async function requireMember(): Promise<SessionUser> {
-  if (authMode() === "single") return { ...LOCAL_USER, role: "admin" };
+  if (authMode() === "single") {
+    // The one user's data points to their row in the users table.
+    if (databaseConfigured()) await ensureLocalUser(LOCAL_USER);
+    return { ...LOCAL_USER, role: "admin" };
+  }
   const user = await currentUser();
   if (!user) throw new AuthError("Log in first.", 401);
   const member = await ensureMember(user);

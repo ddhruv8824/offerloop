@@ -1,23 +1,19 @@
 // Server only. Who may use this Offerloop: members. Signing in (Supabase) proves who you are;
-// becoming a member takes an invite code (or open sign-up, or being an admin). Stored under
-// the "accounts" namespace:
+// becoming a member takes an invite code (or open sign-up, or being an admin). Members are rows
+// in the users table (repos/users.ts). Invite codes are still in the key/value store, under the
+// "accounts" namespace, until they get a table (phase 4):
 //
-//   members/<user id>      one per person: email, role, when they joined, which code
 //   invites                every invite code and how often it's been used
 //   pending/<email hash>   a code entered at sign-up, waiting for the email to be confirmed
+//   members/<user id>      where members were kept before the users table (read only: see getMember)
 
 import { createHash, randomBytes } from "node:crypto";
 import path from "node:path";
 import { openStorage } from "@offerloop/storage";
+import { addUserIfMissing, getUser, listUsers, saveUser, userIds, type Member } from "../repos/users";
 import { adminEmails, signupMode } from "./config";
 
-export interface Member {
-  uid: string;
-  email: string;
-  role: "admin" | "member";
-  joinedAt: string;
-  invite?: string;
-}
+export type { Member };
 
 export interface InviteCode {
   code: string;
@@ -43,15 +39,27 @@ const CACHE_MS = 60_000;
 export async function getMember(uid: string): Promise<Member | null> {
   const hit = cache.get(uid);
   if (hit && Date.now() - hit.at < CACHE_MS) return hit.member;
-  const member = await storage().get<Member>(`members/${uid}`);
+  const member = (await getUser(uid)) ?? (await fromOldStore(uid));
   cache.set(uid, { at: Date.now(), member });
   return member;
 }
 
+/**
+ * A member kept where members were before the users table, moved into it. The copy at startup
+ * (data-migrations.ts) moves everyone; this covers anyone it missed, so nobody is ever locked
+ * out. Goes away with the key/value store.
+ */
+async function fromOldStore(uid: string): Promise<Member | null> {
+  const old = await storage().get<Member>(`members/${uid}`);
+  if (!old?.email) return null;
+  await addUserIfMissing({ ...old, uid });
+  return getUser(uid);
+}
+
 async function saveMember(member: Member): Promise<Member> {
-  await storage().set(`members/${member.uid}`, member);
-  cache.set(member.uid, { at: Date.now(), member });
-  return member;
+  const saved = await saveUser(member);
+  cache.set(saved.uid, { at: Date.now(), member: saved });
+  return saved;
 }
 
 /** Invite codes from INVITE_CODES (comma-separated) always work and never run out. */
@@ -167,11 +175,16 @@ export function setInviteDisabled(code: string, disabled: boolean): Promise<bool
   });
 }
 
-export async function listMembers(): Promise<Member[]> {
-  return (await storage().list<Member>("members/")).map((e) => e.value).sort((a, b) => b.joinedAt.localeCompare(a.joinedAt));
+export function listMembers(): Promise<Member[]> {
+  return listUsers();
 }
 
 /** Every member's id — the scheduler runs each one's workflows. */
-export async function memberIds(): Promise<string[]> {
-  return (await storage().keys("members/")).map((k) => k.slice("members/".length));
+export function memberIds(): Promise<string[]> {
+  return userIds();
+}
+
+/** Members as they were kept before the users table (for the copy into it). */
+export async function oldMembers(): Promise<Member[]> {
+  return (await storage().list<Member>("members/")).map((e) => ({ ...e.value, uid: e.key.slice("members/".length) }));
 }

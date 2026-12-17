@@ -2,7 +2,7 @@
 // the table keeps them under concurrency: one claim at a time, 15 a day, no job queued twice.
 import assert from "node:assert/strict";
 import { after, before, test } from "node:test";
-import { skipWithoutDb, useTestDatabase } from "./test-db.mjs";
+import { addUsers, skipWithoutDb, useTestDatabase } from "./test-db.mjs";
 
 let repo;
 let runs;
@@ -16,6 +16,7 @@ before(async () => {
 /** An empty database with the runs the items are queued from (items link to their run). */
 async function fresh() {
   await useTestDatabase();
+  await addUsers("u1", "u2");
   const r = (id, uid) => ({ id, workflowId: "wf", workflowName: "Daily", startedBy: "manual", status: "running", startedAt: new Date().toISOString(), steps: [], cursor: 0, jobs: [] });
   await runs.importRuns("u1", [r("run1"), r("run2")]);
   await runs.importRuns("u2", [r("run3")]);
@@ -119,6 +120,7 @@ test("keeps everything active plus the newest finished items, 300 in all", opts,
 
 test("copying old data in is exact and safe to repeat", opts, async () => {
   await useTestDatabase();
+  await addUsers("u1");
   const old = [
     { id: "ab12cd34", jobId: "Hirist:5", hiristId: "5", title: "B", company: "C", url: "https://www.hirist.tech/j/b-5", runId: "r0", workflowName: "W", status: "queued", queuedAt: "2026-12-01T10:00:00.000Z", updatedAt: "2026-12-01T10:00:00.000Z" },
     { id: "ef56ab78", jobId: "Hirist:4", hiristId: "4", title: "A", company: "C", location: "Pune", url: "https://www.hirist.tech/j/a-4", runId: "r0", workflowName: "W", status: "applied", message: "ok", queuedAt: "2026-11-30T10:00:00.000Z", updatedAt: "2026-12-01T09:00:00.000Z", claimedAt: "2026-12-01T08:00:00.000Z", trackerSynced: true },

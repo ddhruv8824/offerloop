@@ -42,8 +42,9 @@ from the one before.
 > If your password contains `@ # / ? : %`, the link breaks. Easiest fix: Project Settings →
 > Database → **Reset database password** to one with only letters and numbers.
 
-You don't need to create any tables — Offerloop creates its one table (`offerloop_kv`) on
-first start.
+You don't need to create any tables: on every start the server applies its migrations (the
+`platform` schema) and creates `offerloop_kv`, then copies any older data into the new tables once
+(look for `[data] … done` in the logs).
 
 ## 2. Render: deploy the app
 
@@ -117,7 +118,7 @@ first start.
 | Deploy new code | Push to `main` — Render deploys it automatically |
 | See logs | Render → offerloop → **Logs** |
 | Change a setting | Render → offerloop → **Environment** → edit → save |
-| See your data | Supabase → **Table Editor** → `offerloop_kv` (one row per saved item) |
+| See your data | Supabase → **Table Editor** → schema `platform` (users, workflows, applications…) and `offerloop_kv` for the rest |
 | Own domain | Render → **Settings → Custom Domains**, then set `PUBLIC_URL` to `https://` + it (under a path: [see below](#under-a-path-on-your-own-domain-eg-examplecomofferloop)) |
 
 ## Under a path on your own domain (e.g. example.com/offerloop)

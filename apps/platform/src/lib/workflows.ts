@@ -1,10 +1,8 @@
 "use client";
 
 import { useEffect, useState } from "react";
-import { toSearchProfile } from "./job-finder";
-import { getProfile } from "./profile";
 import type { ApplyItem } from "./apply-queue";
-import { addCard, recordAgentResult, trackedUrls } from "./tracker";
+import { refreshTracker } from "./tracker";
 import { normaliseWorkflow, type Workflow, type WorkflowRun } from "./workflow-defs";
 import { withBase } from "@/lib/base-path";
 
@@ -78,12 +76,6 @@ const browserTimeZone = () => {
   }
 };
 
-/** The profile scheduled searches should use, as it is in this browser right now. */
-const currentProfile = () => {
-  const p = getProfile();
-  return p ? toSearchProfile(p) : undefined;
-};
-
 /* ── One-time move of workflows saved by the old browser-only version ── */
 
 const LEGACY_KEY = "jobswitch.workflows.v1";
@@ -98,7 +90,7 @@ async function migrateLegacy(serverHasNone: boolean) {
   if (!Array.isArray(legacy) || !legacy.length) return false;
   if (serverHasNone) {
     for (const wf of legacy.slice(0, 20).reverse()) {
-      await api("/api/automations", { method: "POST", body: JSON.stringify({ workflow: normaliseWorkflow(wf), timezone: browserTimeZone(), profile: currentProfile() }) });
+      await api("/api/automations", { method: "POST", body: JSON.stringify({ workflow: normaliseWorkflow(wf), timezone: browserTimeZone() }) });
     }
   }
   try {
@@ -109,62 +101,22 @@ async function migrateLegacy(serverHasNone: boolean) {
   return serverHasNone;
 }
 
-/* ── Runs that queued jobs for the Tracker: add them here (the Tracker lives in this browser) ── */
+/* ── Tracker catch-up ─────────────────────────────────── */
 
-async function applyTrackerQueue(runs: WorkflowRun[]) {
-  for (const run of runs) {
-    if (!run.trackerJobIds?.length || run.trackerApplied) continue;
-    const existing = trackedUrls();
-    for (const job of run.jobs.filter((j) => run.trackerJobIds!.includes(j.id))) {
-      if (existing.has(job.url)) continue;
-      addCard({ title: job.title, company: job.company, url: job.url, status: "saved", source: job.source, matchScore: job.score, byWorkflow: run.workflowName });
-      existing.add(job.url);
-    }
-    // Tell the server it's done; if this fails the URL check above stops duplicates next time.
+// The server puts a run's jobs and the job agent's results on the Tracker itself, as they
+// happen. Runs and results from before that (still marked as waiting for the browser) are
+// handed to it here, once; then this browser's copy of the Tracker is refreshed.
+async function catchUpTracker(runs: WorkflowRun[], queue: ApplyItem[]) {
+  const pendingRuns = runs.filter((run) => run.trackerJobIds?.length && !run.trackerApplied);
+  const pendingResults = queue.filter((q) => !q.trackerSynced && q.status !== "queued" && q.status !== "in_progress" && q.status !== "removed");
+  if (!pendingRuns.length && !pendingResults.length) return;
+  for (const run of pendingRuns) {
     await api("/api/automations/runs", { method: "POST", body: JSON.stringify({ action: "tracker-applied", runId: run.id }) }).catch(() => undefined);
   }
-}
-
-/* ── Job agent results: put them on the Tracker here (the Tracker lives in this browser) ── */
-
-const SYNCED_KEY = "offerloop.agent.synced";
-
-/** Results already put on this browser's Tracker — so a lost acknowledgement never adds them twice. */
-function syncedHere(): Set<string> {
-  try {
-    return new Set(JSON.parse(localStorage.getItem(SYNCED_KEY) ?? "[]") as string[]);
-  } catch {
-    return new Set();
+  if (pendingResults.length) {
+    await api("/api/automations/runs", { method: "POST", body: JSON.stringify({ action: "apply-synced", jobIds: pendingResults.map((q) => q.id) }) }).catch(() => undefined);
   }
-}
-
-function rememberSynced(ids: string[]) {
-  try {
-    localStorage.setItem(SYNCED_KEY, JSON.stringify([...syncedHere(), ...ids].slice(-500)));
-  } catch {
-    // storage blocked: the server-side flag still prevents repeats in the normal case
-  }
-}
-
-async function applyAgentResults(queue: ApplyItem[]) {
-  const already = syncedHere();
-  const finished = queue.filter((q) => !q.trackerSynced && q.status !== "queued" && q.status !== "in_progress" && q.status !== "removed");
-  const done = finished.filter((q) => !already.has(q.id));
-  if (!finished.length) return;
-  for (const item of done) {
-    recordAgentResult({
-      title: item.title,
-      company: item.company,
-      url: item.url,
-      status: item.status as Exclude<typeof item.status, "queued" | "in_progress" | "removed">,
-      message: item.message,
-      workflowName: item.workflowName,
-    });
-  }
-  rememberSynced(done.map((q) => q.id));
-  await api("/api/automations/runs", { method: "POST", body: JSON.stringify({ action: "apply-synced", jobIds: finished.map((q) => q.id) }) }).catch(
-    () => undefined,
-  );
+  await refreshTracker().catch(() => undefined);
 }
 
 /* ── Agent key ─────────────────────────────────────────── */
@@ -193,8 +145,7 @@ async function load(): Promise<void> {
   try {
     let data = await api<AutomationsState>("/api/automations");
     if (await migrateLegacy(data.workflows.length === 0)) data = await api<AutomationsState>("/api/automations");
-    await applyTrackerQueue(data.runs);
-    await applyAgentResults(data.applyQueue ?? []);
+    await catchUpTracker(data.runs, data.applyQueue ?? []);
     publish({ ready: true, error: null, data });
   } catch (err) {
     publish({ ...snapshot, ready: true, error: err instanceof Error ? err.message : "Couldn't load automations." });
@@ -269,7 +220,7 @@ export function saveWorkflow(workflow: Workflow): Promise<SavedWorkflow> {
   return after(
     api<{ workflow: SavedWorkflow }>("/api/automations", {
       method: "POST",
-      body: JSON.stringify({ workflow, timezone: browserTimeZone(), profile: currentProfile() }),
+      body: JSON.stringify({ workflow, timezone: browserTimeZone() }),
     }).then((r) => r.workflow),
   );
 }
@@ -286,7 +237,7 @@ export async function loadWorkflow(id: string): Promise<SavedWorkflow | undefine
 
 export function runWorkflow(workflowId: string, jobUrl?: string): Promise<WorkflowRun> {
   return after(
-    api<{ run: WorkflowRun }>("/api/automations/run", { method: "POST", body: JSON.stringify({ workflowId, jobUrl, profile: currentProfile() }) }).then((r) => r.run),
+    api<{ run: WorkflowRun }>("/api/automations/run", { method: "POST", body: JSON.stringify({ workflowId, jobUrl }) }).then((r) => r.run),
   );
 }
 

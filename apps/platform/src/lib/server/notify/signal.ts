@@ -2,7 +2,7 @@
 // person messages CallMeBot's bot once to get an API key, saves it on the Automations page,
 // and the server can text them.
 //
-// Saved per person (StoreData.signal): the "phone" value from the link the bot sends (often
+// Saved per person (user_settings.signal_phone / signal_key_box): the "phone" value from the link the bot sends (often
 // an id like c242bb7d-…, otherwise a number like +919812345678) and the API key (encrypted).
 // On a one-person install, SIGNAL_PHONE and SIGNAL_CALLMEBOT_KEY in the environment also work.
 //
@@ -11,7 +11,7 @@
 
 import { authMode } from "../auth/config";
 import { open } from "../secret-box";
-import { updateStore, type StoreData } from "../store";
+import { setSignalLast, type Settings } from "../repos/settings";
 
 // The address CallMeBot's bot gives you with your key. SIGNAL_CALLMEBOT_URL overrides it,
 // should CallMeBot move it again.
@@ -24,7 +24,7 @@ export interface SignalCreds {
 }
 
 /** This person's Signal settings, or null when they haven't set them up. */
-export function signalCreds(data: Pick<StoreData, "signal">): SignalCreds | null {
+export function signalCreds(data: Pick<Settings, "signal">): SignalCreds | null {
   if (data.signal) {
     const apikey = open(data.signal.keyBox);
     if (apikey) return { phone: data.signal.phone, apikey };
@@ -81,8 +81,6 @@ export async function sendAndRecord(uid: string, creds: SignalCreds, kind: Signa
     result = { ok: false, at: new Date().toISOString(), kind, detail: err instanceof Error ? err.message : String(err) };
     console.warn("[signal]", result.detail);
   }
-  await updateStore(uid, (d) => {
-    d.signalLast = result;
-  }).catch(() => {});
+  await setSignalLast(uid, result).catch(() => {});
   return result;
 }

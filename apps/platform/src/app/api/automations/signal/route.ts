@@ -3,7 +3,7 @@ import { memberRoute } from "@/lib/server/auth/session";
 import { resendApproval, StepFailure } from "@/lib/server/automations/engine";
 import { sendAndRecord, signalCreds } from "@/lib/server/notify/signal";
 import { seal } from "@/lib/server/secret-box";
-import { readStore, updateStore } from "@/lib/server/store";
+import { getSettings, setSignal } from "@/lib/server/repos/settings";
 
 export const dynamic = "force-dynamic";
 
@@ -11,7 +11,7 @@ const masked = (phone: string) => (phone.length > 8 ? `${phone.slice(0, 4)}…${
 
 /** Whether your Signal alerts are set up (never the key), and how the last message went. */
 export const GET = memberRoute(async (_req, _ctx, user) => {
-  const data = await readStore(user.id);
+  const data = await getSettings(user.id);
   const creds = signalCreds(data);
   return NextResponse.json({ configured: Boolean(creds), phone: creds ? masked(creds.phone) : null, last: data.signalLast ?? null });
 });
@@ -24,10 +24,7 @@ export const POST = memberRoute(async (req, _ctx, user) => {
   const body = (await req.json().catch(() => ({}))) as { resend?: unknown; phone?: unknown; apikey?: unknown; remove?: unknown };
 
   if (body.remove === true) {
-    await updateStore(user.id, (d) => {
-      delete d.signal;
-      delete d.signalLast;
-    });
+    await setSignal(user.id, null);
     return NextResponse.json({ ok: true, configured: false });
   }
   if (typeof body.phone === "string" || typeof body.apikey === "string") {
@@ -35,13 +32,11 @@ export const POST = memberRoute(async (req, _ctx, user) => {
     const apikey = String(body.apikey ?? "").trim();
     if (!/^[A-Za-z0-9+_-]{6,64}$/.test(phone)) return NextResponse.json({ error: "Paste the phone= value from CallMeBot's link (an id like c242bb7d-… or +91…)." }, { status: 400 });
     if (!/^[A-Za-z0-9_-]{3,64}$/.test(apikey)) return NextResponse.json({ error: "Paste the API key CallMeBot sent you." }, { status: 400 });
-    await updateStore(user.id, (d) => {
-      d.signal = { phone, keyBox: seal(apikey), savedAt: new Date().toISOString() };
-    });
+    await setSignal(user.id, { phone, keyBox: seal(apikey), savedAt: new Date().toISOString() });
     return NextResponse.json({ ok: true, configured: true, phone: masked(phone) });
   }
 
-  const creds = signalCreds(await readStore(user.id));
+  const creds = signalCreds(await getSettings(user.id));
   if (!creds) return NextResponse.json({ error: "Add your CallMeBot details first." }, { status: 400 });
   try {
     const result =

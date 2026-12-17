@@ -4,8 +4,12 @@ import { platformStorage } from "@/lib/server/store";
 
 export const dynamic = "force-dynamic";
 
-/** The browser-side documents kept per account: what's synced between your devices. */
-const DOCS = new Set(["profile", "tracker", "dsa"]);
+/**
+ * The browser-side documents kept per account: what's synced between your devices. (The profile
+ * and the Tracker have their own tables now: /api/me/profile and /api/me/tracker. Their old
+ * documents stay in offerloop_kv, unread.)
+ */
+const DOCS = new Set(["dsa"]);
 const MAX_BYTES = 1_000_000;
 
 type Ctx = { params: Promise<{ name: string }> };

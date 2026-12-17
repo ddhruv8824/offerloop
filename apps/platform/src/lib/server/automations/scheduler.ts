@@ -1,12 +1,12 @@
 // Server only. Starts scheduled workflows at their time, with in-memory timers.
 //
 // No polling: each enabled workflow has one timer for its next slot (e.g. tomorrow 09:00).
-//   • Startup: read each person's automations once, then plan their timers. A slot missed
+//   • Startup: read each person's workflows once, then plan their timers. A slot missed
 //     while the server was down is due straight away (once, for the latest missed slot).
-//   • At the slot: start the run with one atomic document write (records lastScheduledFor and
-//     creates the run). If that fails, try once more RETRY_AFTER_MS later (09:30); if that
+//   • At the slot: start the run in one transaction (creates the run and records the
+//     workflow's lastScheduledFor; one run per slot, guaranteed by a unique key). If that fails, try once more RETRY_AFTER_MS later (09:30); if that
 //     fails too, wait for the next slot.
-//   • Every save of a person's automations re-plans their timers from the saved data, so
+//   • Every save of a person's workflows re-plans their timers from the saved data, so
 //     creating, editing, disabling and deleting workflows need no extra reads.
 //   • Stuck runs (a restart cut one off) are only possible after a restart or a crash, so
 //     they're checked just then: STUCK_CHECK_MS after a "running" run's step started.
@@ -18,7 +18,7 @@
 import { dueSlot, nextOccurrence, isValidTimeZone, type Schedule } from "@/lib/schedule";
 import type { Workflow, WorkflowRun } from "@/lib/workflow-defs";
 import { takeReadStats } from "@offerloop/storage";
-import { readStore } from "../store";
+import { listWorkflows } from "../repos/workflows";
 import { allUserIds } from "../users";
 import { isRunActive, recoverStuckRuns, startScheduledRun, STUCK_AFTER_MS, type ScheduledStart } from "./engine";
 import { runningRuns } from "../repos/runs";
@@ -284,7 +284,7 @@ export function createScheduler(deps: SchedulerDeps, clock: Clock) {
       started = true;
       setScheduleListener({
         // A save carries the workflows; runs live in their own table (stuck checks don't change here).
-        saved: (uid, data) => planUser(uid, { workflows: data.workflows, runs: [] }),
+        saved: (uid, workflows) => planUser(uid, { workflows, runs: [] }),
         runCrashed: (uid) => scheduleStuckCheck(uid, clock.now() + STUCK_CHECK_MS),
       });
       await track(loadAll());
@@ -362,8 +362,8 @@ const state = (g.__offerloopScheduler ??= {});
 
 /** What planning one person's timers needs: their workflows, and their runs still marked running. */
 async function loadForScheduler(uid: string) {
-  const [data, runs] = await Promise.all([readStore(uid), runningRuns(uid)]);
-  return { workflows: data.workflows, runs };
+  const [workflows, runs] = await Promise.all([listWorkflows(uid), runningRuns(uid)]);
+  return { workflows, runs };
 }
 
 function server(): Scheduler {

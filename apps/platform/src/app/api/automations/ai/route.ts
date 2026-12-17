@@ -3,7 +3,7 @@ import { listModels, PROVIDERS, resolveConfig } from "@offerloop/resume-studio/s
 import { automationLlm, isProvider, maskKey } from "@/lib/server/ai-key";
 import { memberRoute } from "@/lib/server/auth/session";
 import { open, seal } from "@/lib/server/secret-box";
-import { readStore, updateStore } from "@/lib/server/store";
+import { getSettings, setAi } from "@/lib/server/repos/settings";
 
 export const dynamic = "force-dynamic";
 
@@ -11,7 +11,7 @@ const providers = Object.entries(PROVIDERS).map(([id, p]) => ({ id, label: p.lab
 
 /** Whether automations have an AI key (never the key itself), and the providers to pick from. */
 export const GET = memberRoute(async (_req, _ctx, user) => {
-  const data = await readStore(user.id);
+  const data = await getSettings(user.id);
   const key = data.ai ? open(data.ai.keyBox) : null;
   const usable = automationLlm(data);
   return NextResponse.json({
@@ -29,7 +29,7 @@ export const GET = memberRoute(async (_req, _ctx, user) => {
 export const POST = memberRoute(async (req, _ctx, user) => {
   const body = (await req.json().catch(() => ({}))) as { provider?: unknown; model?: unknown; apiKey?: unknown; remove?: unknown };
   if (body.remove === true) {
-    await updateStore(user.id, (d) => void delete d.ai);
+    await setAi(user.id, null);
     return NextResponse.json({ ok: true, configured: false });
   }
 
@@ -57,9 +57,7 @@ export const POST = memberRoute(async (req, _ctx, user) => {
   }
 
   try {
-    await updateStore(user.id, (d) => {
-      d.ai = { provider, model: cfg.model, keyBox: seal(apiKey), savedAt: new Date().toISOString() };
-    });
+    await setAi(user.id, { provider, model: cfg.model, keyBox: seal(apiKey), savedAt: new Date().toISOString() });
   } catch (err) {
     return NextResponse.json({ error: err instanceof Error ? err.message : "Couldn't save the key." }, { status: 500 });
   }

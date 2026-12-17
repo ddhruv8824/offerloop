@@ -10,7 +10,7 @@ The **Tracker** is one board for every application: *Saved → Applied → In re
 ## How cards get there
 
 - **Track** on any job in the [Job Finder](/docs/jobs);
-- **Add to my tracker** in an [automation](/docs/automations) — approved jobs appear the next time you open Offerloop;
+- **Add to my tracker** in an [automation](/docs/automations) — approved jobs are added to your Tracker as soon as the step runs;
 - the [Hirist agent](/docs/hirist-agent) — applied jobs move to *Applied*; jobs that need you get the next step *Finish applying on Hirist*;
 - **Add job** on the Tracker, for anything else.
 
