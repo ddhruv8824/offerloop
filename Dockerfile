@@ -7,6 +7,8 @@
 FROM node:22-slim AS build
 WORKDIR /app
 RUN corepack enable
+# Prisma's migration engine needs OpenSSL, which the slim image leaves out.
+RUN apt-get update && apt-get install -y --no-install-recommends openssl && rm -rf /var/lib/apt/lists/*
 
 # The lockfile pins every package to the versions that were tested; --frozen-lockfile below
 # fails the build instead of quietly installing newer ones.
@@ -15,6 +17,8 @@ COPY apps/platform/package.json apps/platform/
 COPY modules/resume-studio/package.json modules/resume-studio/
 COPY shared/storage/package.json shared/storage/
 COPY services/job-agent/package.json services/job-agent/
+# The database package generates its Prisma client on install, from its schema.
+COPY shared/database ./shared/database
 RUN pnpm install --frozen-lockfile
 
 COPY apps/platform ./apps/platform
@@ -30,6 +34,7 @@ ENV NEXT_TELEMETRY_DISABLED=1 \
 RUN pnpm --filter @offerloop/platform build
 
 FROM node:22-slim
+RUN apt-get update && apt-get install -y --no-install-recommends openssl && rm -rf /var/lib/apt/lists/*
 COPY --from=build /app /app
 # `next start` reads next.config.ts again, so it must see the same values as the build.
 ARG BASE_PATH=""
@@ -48,4 +53,6 @@ ENV NODE_ENV=production \
 # Without DATABASE_URL, mount a persistent disk or volume at /data.
 EXPOSE 3100
 
-CMD ["sh", "-c", "exec node node_modules/next/dist/bin/next start --port \"$PORT\" --hostname 0.0.0.0"]
+# With a database, bring its tables up to date first (shared/database/prisma/migrations). If a
+# migration fails, the server doesn't start, so the host keeps the previous version running.
+CMD ["sh", "-c", "if [ -n \"$DATABASE_URL\" ]; then (cd /app/shared/database && node node_modules/prisma/build/index.js migrate deploy) || exit 1; fi; exec node node_modules/next/dist/bin/next start --port \"$PORT\" --hostname 0.0.0.0"]

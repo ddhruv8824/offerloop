@@ -1,0 +1,59 @@
+# @offerloop/database
+
+The platform's relational tables (Postgres, through Prisma). Data is moving here from the
+`offerloop_kv` key/value table one feature at a time; `@offerloop/storage` keeps serving the
+rest until it has all moved.
+
+| Phase | Tables |
+|---|---|
+| 1 (now) | `salary_observations`, `apply_queue`, `workflow_runs` |
+| 2 | users, career profiles, workflows, applications, user settings |
+| 3 | resumes and versions, learning items, study notes, DSA progress |
+| 4 | invite codes, agent credentials, approval tokens, AI caches |
+| last | remove `offerloop_kv` |
+
+## Rules
+
+- **Tables live in the `platform` Postgres schema**, migration history included. That keeps them apart from
+  `offerloop_kv` and from the job agent's own Prisma tables (`services/job-agent`, its own
+  schema and migrations), and out of Supabase's public REST API.
+- **Naming:** models are singular PascalCase, tables plural snake_case, columns snake_case.
+- **Ids and times:** ids are text and times are `timestamptz`.
+- **JSONB is for snapshots** that are always read and written whole. Anything queried or shared on its own gets columns or a table.
+- **One client per server process** (`database()`), with a pool of `DATABASE_POOL_MAX` (default 3) connections. Never one per request.
+- **Keep transactions short:** do slow work (searches, AI calls) outside them.
+- **The job agent never connects here.** It uses the platform's authenticated `/api/agent/*` endpoints.
+- **Postgres only:** these tables have no JSON-file version. Without `DATABASE_URL`, the
+  features that use them say they need the database, and everything else works as before.
+
+## Local setup
+
+```bash
+docker run -d --name offerloop-db -p 5432:5432 -e POSTGRES_PASSWORD=dev postgres:16
+export DATABASE_URL=postgresql://postgres:dev@localhost:5432/postgres
+pnpm --filter @offerloop/database migrate:deploy
+```
+
+Tests that need the database run when `TEST_DATABASE_URL` points at a Postgres you don't mind
+wiping (its `platform` tables are emptied).
+
+## Changing the schema
+
+1. Edit `prisma/schema.prisma`.
+2. `pnpm --filter @offerloop/database migrate:dev --name <what_changed>` against a **local** database, which creates `prisma/migrations/<time>_<name>/migration.sql`.
+3. Add anything Prisma can't express (partial unique indexes) to that SQL file by hand.
+4. Commit the schema and the migration together.
+
+## Deploying
+
+The Docker image runs `prisma migrate deploy` before starting the server whenever `DATABASE_URL`
+is set. If a migration fails, the new server doesn't start, and Render keeps the old one running. Use
+Supabase's **Session pooler** string: the direct connection is IPv6-only and fails from Render.
+
+After a deploy that adds tables for existing data, copy that data in once (safe to repeat,
+and it never deletes anything from `offerloop_kv`):
+
+```bash
+cd apps/platform
+DATABASE_URL="<session pooler string>" npx tsx scripts/copy-kv-to-tables.ts
+```

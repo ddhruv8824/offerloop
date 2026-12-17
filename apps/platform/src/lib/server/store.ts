@@ -4,7 +4,8 @@
 //
 //   users/<uid>/automations      everything one person's automations need (StoreData)
 //   users/<uid>/learn-notes/<k>  their AI study notes, one per tool (large, so kept apart)
-//   market                       pay seen in public job postings — shared by everyone
+//   market                       when each role's salary sample last ran — shared by everyone
+//                                (the pay itself is in the salary_observations table)
 //   index/agent-keys/<hash>      which person a job-agent key belongs to
 //   index/approval-links/<hash>  which person a one-tap approval link belongs to
 //
@@ -15,7 +16,6 @@ import { storeSaved } from "./automations/schedule-events";
 import { trimQueue, type ApplyItem } from "@/lib/apply-queue";
 import type { SearchProfile } from "@/lib/jobs";
 import type { LearnItem } from "@/lib/learn";
-import type { SalaryObservation } from "@/lib/salary";
 import type { Workflow, WorkflowRun } from "@/lib/workflow-defs";
 import type { ApprovalLink } from "./approval-links";
 import type { SignalResult } from "./notify/signal";
@@ -49,18 +49,14 @@ export interface StoreData {
   };
 }
 
-/** Shared by everyone: pay published in job postings, and when each role was last sampled. */
+/** Shared by everyone: when each role's wide salary sample last ran. (The pay data itself is in the salary_observations table.) */
 export interface MarketData {
-  salaryObservations: SalaryObservation[];
   /** Per role keyword: when its wide salary sample last ran. */
   marketScans: Record<string, string>;
 }
 
 const MAX_RUNS = 100;
 const MAX_SEEN = 3000;
-const MAX_OBSERVATIONS = 4000;
-/** Pay goes stale: postings older than this no longer describe today's market. */
-const OBSERVATION_DAYS = 120;
 
 const dir = () => process.env.OFFERLOOP_DATA_DIR || process.env.JOBSWITCH_DATA_DIR || path.join(process.cwd(), ".data");
 export const platformStorage = () => openStorage({ fileRoot: dir(), namespace: "platform" });
@@ -99,8 +95,11 @@ async function adoptLocal(uid: string) {
   }
 }
 
+/** Fields older documents may still carry, from before the shared market document. */
+type OldFields = { salaryObservations?: unknown; marketScans?: unknown };
+
 /** A saved document as StoreData (older documents may still carry the shared market fields). */
-function fromSaved(saved: (Partial<StoreData> & Partial<MarketData>) | null): StoreData {
+function fromSaved(saved: (Partial<StoreData> & OldFields) | null): StoreData {
   const { salaryObservations: _s, marketScans: _m, ...mine } = saved ?? {};
   return { ...empty(), ...mine };
 }
@@ -112,7 +111,7 @@ const damaged = (err: unknown) =>
 async function load(uid: string): Promise<StoreData> {
   await adoptLocal(uid);
   try {
-    return fromSaved(await platformStorage().get<Partial<StoreData> & Partial<MarketData>>(userKey(uid, "automations")));
+    return fromSaved(await platformStorage().get<Partial<StoreData> & OldFields>(userKey(uid, "automations")));
   } catch (err) {
     throw damaged(err);
   }
@@ -161,7 +160,7 @@ export function updateStoreAtomic<T>(uid: string, change: (data: StoreData) => T
     const written: { data?: StoreData } = {};
     let result: T;
     try {
-      result = await platformStorage().update<Partial<StoreData> & Partial<MarketData>, T>(userKey(uid, "automations"), async (current) => {
+      result = await platformStorage().update<Partial<StoreData> & OldFields, T>(userKey(uid, "automations"), async (current) => {
       const data = fromSaved(current);
       const out = await change(data);
       trim(data);
@@ -179,7 +178,9 @@ export function updateStoreAtomic<T>(uid: string, change: (data: StoreData) => T
 
 /* ── Shared market data ───────────────────────────────── */
 
-const emptyMarket = (): MarketData => ({ salaryObservations: [], marketScans: {} });
+// The document may still hold the pay data from before the salary_observations table
+// ("salaryObservations"): it's kept as it is (copied into the table, never deleted here).
+const emptyMarket = (): MarketData => ({ marketScans: {} });
 
 export function readMarket(): Promise<MarketData> {
   return serialized("market", async () => ({ ...emptyMarket(), ...(await platformStorage().get<Partial<MarketData>>("market")) }));
@@ -189,8 +190,6 @@ export function updateMarket<T>(change: (data: MarketData) => T): Promise<T> {
   return serialized("market", async () => {
     const data = { ...emptyMarket(), ...(await platformStorage().get<Partial<MarketData>>("market")) };
     const result = change(data);
-    const cutoff = new Date(Date.now() - OBSERVATION_DAYS * 86_400_000).toISOString();
-    data.salaryObservations = data.salaryObservations.filter((o) => o.seenAt >= cutoff).slice(-MAX_OBSERVATIONS);
     await platformStorage().set("market", data);
     return result;
   });

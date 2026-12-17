@@ -1,0 +1,43 @@
+// Offerloop's relational data, moving out of the offerloop_kv key/value table one feature at a
+// time (see README.md). Conventions, for every table added later:
+//
+//   • Tables live in the "platform" Postgres schema: apart from offerloop_kv (public) and from
+//     the job agent's own Prisma tables, and not exposed by Supabase's public REST API.
+//   • Models are singular PascalCase (SalaryObservation); tables plural snake_case
+//     (salary_observations); columns snake_case, mapped to camelCase fields.
+//   • Ids are text (existing ids are short strings; new ones are UUIDs). Times are timestamptz.
+//   • user_id is the Supabase account id (or "local" on a one-person install). It gets a foreign
+//     key once users have their own table.
+//   • JSONB holds snapshots that are always read and written whole (a run's steps and jobs);
+//     anything queried or shared on its own gets columns or its own table.
+
+generator client {
+  provider = "prisma-client"
+  output   = "../src/generated"
+}
+
+datasource db {
+  provider = "postgresql"
+  schemas  = ["platform"]
+}
+
+/// Pay published in public job postings, shared by everyone. One row per posting: a newer
+/// sighting replaces the older one. Kept for 120 days, at most 4,000 rows (see the platform's
+/// salary repository).
+model SalaryObservation {
+  jobId         String   @id @map("job_id")
+  title         String
+  company       String
+  location      String
+  /// Lakh per annum. 0 when the posting only said "up to".
+  minLpa        Float    @map("min_lpa")
+  maxLpa        Float    @map("max_lpa")
+  minExperience Float?   @map("min_experience")
+  maxExperience Float?   @map("max_experience")
+  source        String
+  seenAt        DateTime @map("seen_at") @db.Timestamptz(3)
+
+  @@index([seenAt(sort: Desc)])
+  @@map("salary_observations")
+  @@schema("platform")
+}

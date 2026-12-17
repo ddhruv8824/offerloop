@@ -7,11 +7,16 @@
 //                        from the local user if the site ran as a one-person install meanwhile.
 // A marker ("legacy-migrated") records where it went, so it moves exactly once.
 
+import { databaseConfigured } from "@offerloop/database";
+import type { SalaryObservation } from "@/lib/salary";
 import { authMode } from "./auth/config";
+import { recordObservations } from "./repos/salary";
 import { seal } from "./secret-box";
 import { indexSet, platformStorage, type MarketData, type StoreData } from "./store";
 
 const MARKER = "legacy-migrated";
+/** What the pre-accounts document held besides one person's data. */
+type LegacyMarket = { salaryObservations: SalaryObservation[]; marketScans: Record<string, string> };
 type Marker = { to: string; at: string };
 
 let running: Promise<void> | null = null;
@@ -39,16 +44,15 @@ async function migrate(uid: string): Promise<void> {
     return;
   }
 
-  // Pay data from postings belongs to everyone.
+  // Pay data from postings belongs to everyone (the table; without a database it stays where it is).
   if (!fromLocal) {
-    const legacy = old as StoreData & Partial<MarketData>;
-    const market = (await s.get<MarketData>("market")) ?? { salaryObservations: [], marketScans: {} };
-    const byId = new Map(market.salaryObservations.map((o) => [o.jobId, o]));
-    for (const o of legacy.salaryObservations ?? []) if (!byId.has(o.jobId)) byId.set(o.jobId, o);
-    await s.set("market", { salaryObservations: [...byId.values()], marketScans: { ...(legacy.marketScans ?? {}), ...market.marketScans } });
+    const legacy = old as StoreData & Partial<LegacyMarket>;
+    if (legacy.salaryObservations?.length && databaseConfigured()) await recordObservations(legacy.salaryObservations, { keepExisting: true });
+    const market = (await s.get<MarketData>("market")) ?? { marketScans: {} };
+    await s.set("market", { ...market, marketScans: { ...(legacy.marketScans ?? {}), ...market.marketScans } });
   }
 
-  const { salaryObservations: _o, marketScans: _m, ...mine } = old as StoreData & Partial<MarketData>;
+  const { salaryObservations: _o, marketScans: _m, ...mine } = old as StoreData & Partial<LegacyMarket>;
   // Data from older versions may lack newer fields: start from the defaults.
   const data: StoreData = { workflows: [], runs: [], seenJobs: {}, applyQueue: [], learning: [], approvalLinks: [], ...(mine as Partial<StoreData>) };
 
