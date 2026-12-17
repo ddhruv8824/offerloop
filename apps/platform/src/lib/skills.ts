@@ -293,6 +293,12 @@ export function searchSkills(query: string, picked: string[] = [], limit = 8): S
  * The skill to save for what someone typed: the catalogue spelling when it's clearly the
  * same skill ("langraph" → "LangGraph", "reactjs" → "React"), else their text as typed.
  */
+/** Every catalogue skill's name (what the skills table starts with). */
+export const CATALOGUE_SKILLS: readonly string[] = SKILLS.map((s) => s.name);
+
+/** A skill's identity: its name after spelling fixes, lower-cased ("langraph" → "langgraph"). */
+export const skillKey = (input: string) => normalizeSkill(input).toLowerCase();
+
 export function normalizeSkill(input: string): string {
   const typed = input.trim().replace(/\s+/g, " ");
   if (!typed) return "";

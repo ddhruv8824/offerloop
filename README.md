@@ -40,8 +40,9 @@ pnpm install
 pnpm dev            # http://localhost:3100
 ```
 
-Without Supabase settings it runs as a **one-person install**: no sign-in, your data under the
-`local` user in `apps/platform/.data`. Add the settings below to try accounts.
+It needs a Postgres database: set `DATABASE_URL` (a local Postgres, or a free Supabase project's
+session pooler string). Without Supabase settings it runs as a **one-person install**: no sign-in,
+your data under the `local` user. Add the settings below to try accounts.
 
 ## Deploy
 
@@ -67,7 +68,7 @@ Set in `apps/platform/.env.local` locally, or in your host's environment.
 | `ADMIN_EMAILS` | Comma-separated admins: no invite needed, Admin page (invites, members). The first admin to sign in inherits the data from before accounts. |
 | `INVITE_CODES` | Optional codes that always work. Others are made on the Admin page. |
 | `SIGNUP_MODE` | `open` = anyone can sign up. Default: invite-only. |
-| `DATABASE_URL` | Postgres (e.g. Supabase session pooler). Without it, JSON files under `OFFERLOOP_DATA_DIR` — except automation runs, the Hirist apply queue and salary data, which need the database (`shared/database`). |
+| `DATABASE_URL` | Postgres (e.g. Supabase session pooler). Required: members, profiles, workflows, runs, the Tracker and settings are tables (`shared/database`); the rest is still in `offerloop_kv` until it moves. |
 | `DATABASE_POOL_MAX` | Connections the database tables may use per server (default 3). |
 | `PUBLIC_URL` | The site's address (redirects, Signal links). On Render, `RENDER_EXTERNAL_URL` is used. |
 | `SUPPORT_EMAIL` | Contact shown in the privacy policy and terms. |

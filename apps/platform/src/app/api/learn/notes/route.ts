@@ -1,6 +1,7 @@
 import { NextResponse, type NextRequest } from "next/server";
 import { LlmConfigError, resolveConfig, writeStudyNotes } from "@offerloop/resume-studio/server";
 import type { StudyNotes } from "@/lib/learn";
+import { getProfile } from "@/lib/server/repos/profiles";
 import { readStore, readStudyNotes, saveStudyNotes, updateStore } from "@/lib/server/store";
 
 import { memberRoute } from "@/lib/server/auth/session";
@@ -39,7 +40,7 @@ export const POST = memberRoute<NextRequest>(async (req, _ctx, user) => {
   }
 
   const fromBrowser = Array.isArray(body.knownSkills) ? body.knownSkills.filter((s): s is string => typeof s === "string").map((s) => s.slice(0, 40)) : [];
-  const knownSkills = fromBrowser.length ? fromBrowser.slice(0, 60) : (data.profile?.skills ?? []);
+  const knownSkills = fromBrowser.length ? fromBrowser.slice(0, 60) : ((await getProfile(user.id))?.skills ?? []);
   try {
     const written = await writeStudyNotes(cfg, {
       skill: item.skill,

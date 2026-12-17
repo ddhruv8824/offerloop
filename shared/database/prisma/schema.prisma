@@ -6,8 +6,8 @@
 //   • Models are singular PascalCase (SalaryObservation); tables plural snake_case
 //     (salary_observations); columns snake_case, mapped to camelCase fields.
 //   • Ids are text (existing ids are short strings; new ones are UUIDs). Times are timestamptz.
-//   • user_id is the Supabase account id (or "local" on a one-person install). It gets a foreign
-//     key once users have their own table.
+//   • user_id is the Supabase account id (or "local" on a one-person install): users.id, with a
+//     foreign key (ON DELETE CASCADE) from every table that holds one person's data.
 //   • JSONB holds snapshots that are always read and written whole (a run's steps and jobs);
 //     anything queried or shared on its own gets columns or its own table.
 
@@ -69,6 +69,7 @@ model ApplyQueueItem {
   /// Insertion order: claims go oldest first, lists newest first.
   seq             BigInt      @unique @default(autoincrement())
   userId          String      @map("user_id")
+  user            User        @relation(fields: [userId], references: [id], onDelete: Cascade)
   /// The run that approved it. Set to null when that run is trimmed away.
   runId           String?     @map("run_id")
   run             WorkflowRun? @relation(fields: [runId], references: [id], onDelete: SetNull)
@@ -84,7 +85,7 @@ model ApplyQueueItem {
   message         String?
   /// The resume tailored to this job (a Resume Studio version id).
   resumeVersionId String?     @map("resume_version_id")
-  /// The browser has put the result on the Tracker.
+  /// The result is on the Tracker.
   trackerSynced   Boolean?    @map("tracker_synced")
   queuedAt        DateTime    @map("queued_at") @db.Timestamptz(3)
   updatedAt       DateTime    @map("updated_at") @db.Timestamptz(3)
@@ -127,8 +128,10 @@ enum RunStartedBy {
 model WorkflowRun {
   id             String         @id
   userId         String         @map("user_id")
-  /// The workflow (still in offerloop_kv; it gets a foreign key when workflows have a table).
-  workflowId     String         @map("workflow_id")
+  user           User           @relation(fields: [userId], references: [id], onDelete: Cascade)
+  /// The workflow. Set to null when the workflow is deleted (the run stays in the history).
+  workflowId     String?        @map("workflow_id")
+  workflow       Workflow?      @relation(fields: [workflowId], references: [id], onDelete: SetNull)
   workflowName   String         @map("workflow_name")
   startedBy      RunStartedBy   @map("started_by")
   /// The schedule slot a scheduled run is for; null for manual runs. Unique per workflow, so
@@ -175,5 +178,285 @@ model DataMigration {
   summary    String?
 
   @@map("data_migrations")
+  @@schema("platform")
+}
+
+/* ── Phase 2: people, their profile and settings, workflows and the Tracker ───────────────── */
+
+enum UserRole {
+  admin
+  member
+
+  @@map("user_role")
+  @@schema("platform")
+}
+
+/// A member: someone allowed to use this Offerloop. The id is their Supabase Auth user id
+/// (Supabase keeps the password and sign-in; this table only says who's in). "local" on a
+/// one-person install. Invite codes stay in the key/value store until phase 4.
+model User {
+  id        String   @id
+  /// Lower case, as they signed in with it.
+  email     String
+  role      UserRole
+  joinedAt  DateTime @map("joined_at") @db.Timestamptz(3)
+  /// The invite code they joined with.
+  invite    String?
+
+  profile         CareerProfile?
+  settings        UserSettings?
+  skills          UserSkill[]
+  workflows       Workflow[]
+  runs            WorkflowRun[]
+  applyQueue      ApplyQueueItem[]
+  applications    Application[]
+  emailDetections EmailDetection[]
+
+  @@index([email])
+  @@map("users")
+  @@schema("platform")
+}
+
+/// The career profile every tool reads (one per person). Skills are in user_skills.
+model CareerProfile {
+  userId          String   @id @map("user_id")
+  user            User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  name            String
+  headline        String
+  resumeFileName  String?  @map("resume_file_name")
+  targetRole      String   @map("target_role")
+  experienceYears Float    @map("experience_years")
+  /// Places they'd work, in their order (e.g. "Bengaluru", "Remote").
+  locations       String[]
+  /// Lakh per annum.
+  minSalaryLpa    Float?   @map("min_salary_lpa")
+  currentCtcLpa   Float?   @map("current_ctc_lpa")
+  dealBreakers    String[] @map("deal_breakers")
+  createdAt       DateTime @map("created_at") @db.Timestamptz(3)
+  updatedAt       DateTime @map("updated_at") @db.Timestamptz(3)
+
+  @@map("career_profiles")
+  @@schema("platform")
+}
+
+/// Every skill anyone has, once: the catalogue's (seeded at startup) and ones people typed.
+/// `key` is the name lower-cased after spelling fixes ("langraph" → "langgraph"), so "React"
+/// and "react" are one skill.
+model Skill {
+  id        Int         @id @default(autoincrement())
+  key       String      @unique
+  /// How it's shown: the catalogue's spelling, or the first person's.
+  name      String
+  createdAt DateTime    @default(now()) @map("created_at") @db.Timestamptz(3)
+  users     UserSkill[]
+
+  @@map("skills")
+  @@schema("platform")
+}
+
+/// A person's skills, in their order.
+model UserSkill {
+  userId   String @map("user_id")
+  user     User   @relation(fields: [userId], references: [id], onDelete: Cascade)
+  skillId  Int    @map("skill_id")
+  skill    Skill  @relation(fields: [skillId], references: [id], onDelete: Restrict)
+  position Int
+
+  @@id([userId, skillId])
+  @@index([skillId])
+  @@map("user_skills")
+  @@schema("platform")
+}
+
+/// One person's settings. Keys are stored only encrypted (secret-box: AES-GCM with the
+/// server's secret), never sent back to the browser.
+///
+/// Also in the migration SQL: a Signal or AI setting is all there or not at all, e.g.
+///   CHECK ((signal_phone IS NULL) = (signal_key_box IS NULL))
+model UserSettings {
+  userId          String    @id @map("user_id")
+  user            User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  /// CallMeBot account id (or number) for Signal alerts, and its key (encrypted).
+  signalPhone     String?   @map("signal_phone")
+  signalKeyBox    String?   @map("signal_key_box")
+  signalSavedAt   DateTime? @map("signal_saved_at") @db.Timestamptz(3)
+  /// How the last Signal message went: { ok, at, kind, detail? }.
+  signalLast      Json?     @map("signal_last") @db.JsonB
+  /// The AI key automations tailor resumes with (encrypted).
+  aiProvider      String?   @map("ai_provider")
+  aiModel         String?   @map("ai_model")
+  aiKeyBox        String?   @map("ai_key_box")
+  aiSavedAt       DateTime? @map("ai_saved_at") @db.Timestamptz(3)
+  /// When Gmail was last checked for application updates.
+  gmailLastScanAt DateTime? @map("gmail_last_scan_at") @db.Timestamptz(3)
+  /// The Tracker has started (with the sample cards, or the person's own): it's never refilled.
+  trackerSeeded   Boolean   @default(false) @map("tracker_seeded")
+  updatedAt       DateTime  @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  @@map("user_settings")
+  @@schema("platform")
+}
+
+/// A saved workflow. Its trigger and steps are JSONB: always read and written whole, and
+/// checked field by field before saving (see the platform's automations/validate.ts).
+model Workflow {
+  id               String    @id
+  userId           String    @map("user_id")
+  user             User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  name             String
+  enabled          Boolean
+  /// { kind: "manual" } | { kind: "daily", time } | { kind: "weekly", day, time }
+  trigger          Json      @db.JsonB
+  /// WorkflowStep[]: { uid, actionId, settings }
+  steps            Json      @db.JsonB
+  /// IANA timezone the trigger's time is in.
+  timezone         String?
+  /// The newest schedule slot a run was created for (set in the same transaction as that run).
+  lastScheduledFor DateTime? @map("last_scheduled_for") @db.Timestamptz(3)
+  createdAt        DateTime  @map("created_at") @db.Timestamptz(3)
+  updatedAt        DateTime  @map("updated_at") @db.Timestamptz(3)
+  runs             WorkflowRun[]
+  seenJobs         WorkflowSeenJob[]
+
+  @@index([userId, createdAt(sort: Desc)])
+  @@map("workflows")
+  @@schema("platform")
+}
+
+/// Jobs a workflow already reported, so a scheduled run shows only what's new. The newest
+/// 3,000 per workflow are kept.
+model WorkflowSeenJob {
+  workflowId String   @map("workflow_id")
+  workflow   Workflow @relation(fields: [workflowId], references: [id], onDelete: Cascade)
+  /// Offerloop's job id, e.g. "Hirist:1671060".
+  jobId      String   @map("job_id")
+  seenAt     DateTime @map("seen_at") @db.Timestamptz(3)
+
+  @@id([workflowId, jobId])
+  @@index([workflowId, seenAt(sort: Desc)])
+  @@map("workflow_seen_jobs")
+  @@schema("platform")
+}
+
+enum ApplicationStatus {
+  saved
+  applied
+  in_review
+  assessment
+  interview
+  offer
+  rejected
+
+  @@map("application_status")
+  @@schema("platform")
+}
+
+/// One Tracker card: a job someone is going for. Ids are per person (the sample cards have the
+/// same ids for everyone), so the key is (user_id, id). Changes run in transactions holding a
+/// per-user lock (see the platform's tracker repository).
+model Application {
+  userId        String            @map("user_id")
+  user          User              @relation(fields: [userId], references: [id], onDelete: Cascade)
+  id            String
+  title         String
+  company       String
+  companySlug   String?           @map("company_slug")
+  jobId         String?           @map("job_id")
+  url           String?
+  source        String?
+  status        ApplicationStatus
+  matchScore    Float?            @map("match_score")
+  resumeVersion String?           @map("resume_version")
+  practiceScore Float?            @map("practice_score")
+  nextStep      String?           @map("next_step")
+  notes         String?
+  /// One of the example cards a new Tracker starts with.
+  sample        Boolean           @default(false)
+  createdAt     DateTime          @map("created_at") @db.Timestamptz(3)
+  updatedAt     DateTime          @map("updated_at") @db.Timestamptz(3)
+  /// Board order: newest card first (a card added later gets a higher number).
+  position      Int
+  events        ApplicationEvent[]
+
+  @@id([userId, id])
+  @@index([userId, url])
+  @@map("applications")
+  @@schema("platform")
+}
+
+enum ApplicationEventSource {
+  you
+  email
+  workflow
+  sample
+
+  @@map("application_event_source")
+  @@schema("platform")
+}
+
+/// A line on a card's timeline: what happened and, for a move, from where to where.
+model ApplicationEvent {
+  userId        String                 @map("user_id")
+  id            String
+  applicationId String                 @map("application_id")
+  application   Application            @relation(fields: [userId, applicationId], references: [userId, id], onDelete: Cascade)
+  /// Timeline order.
+  seq           BigInt                 @unique @default(autoincrement())
+  at            DateTime               @db.Timestamptz(3)
+  text          String
+  source        ApplicationEventSource
+  fromStatus    ApplicationStatus?     @map("from_status")
+  toStatus      ApplicationStatus?     @map("to_status")
+  /// The words in an email that decided it.
+  evidence      String?
+  /// The Gmail message it came from.
+  messageId     String?                @map("message_id")
+  /// An automatic move the person undid.
+  undone        Boolean                @default(false)
+
+  @@id([userId, id])
+  @@index([userId, applicationId])
+  @@map("application_events")
+  @@schema("platform")
+}
+
+enum EmailDetectionState {
+  /// Looked at: not about an application, or already acted on.
+  checked
+  /// Waiting for the person: low confidence, or no card matched.
+  suggested
+  /// The person dismissed (or accepted) the suggestion.
+  dismissed
+
+  @@map("email_detection_state")
+  @@schema("platform")
+}
+
+/// Every Gmail message a scan looked at (so it isn't fetched again), with what it said when
+/// it was about an application. Never the email body. The newest 2,000 per person are kept,
+/// plus everything still waiting for them.
+model EmailDetection {
+  userId     String              @map("user_id")
+  user       User                @relation(fields: [userId], references: [id], onDelete: Cascade)
+  messageId  String              @map("message_id")
+  state      EmailDetectionState
+  /// Set when it's about an application.
+  kind       String?
+  confidence String?
+  sender     String?
+  subject    String?
+  /// The email's own date.
+  sentAt     String?             @map("sent_at")
+  evidence   String?
+  /// For a suggestion: the card it seems to be about, and why it's a suggestion.
+  cardId     String?             @map("card_id")
+  reason     String?
+  /// Order the scan saw it in.
+  seq        BigInt              @unique @default(autoincrement())
+  checkedAt  DateTime            @map("checked_at") @db.Timestamptz(3)
+
+  @@id([userId, messageId])
+  @@index([userId, state])
+  @@map("email_detections")
   @@schema("platform")
 }

@@ -16,7 +16,8 @@ const json = (v: unknown) => (v === undefined ? Prisma.DbNull : (v as Prisma.Inp
 
 export const fromRow = (r: Row): WorkflowRun => ({
   id: r.id,
-  workflowId: r.workflowId,
+  // "" once the workflow is deleted (the run stays in the history).
+  workflowId: r.workflowId ?? "",
   workflowName: r.workflowName,
   startedBy: r.startedBy,
   status: r.status,
@@ -36,7 +37,7 @@ export const fromRow = (r: Row): WorkflowRun => ({
 
 /** The columns a run's fields fill (everything but id, user and schedule slot, which never change). */
 const columns = (run: WorkflowRun) => ({
-  workflowId: run.workflowId,
+  workflowId: run.workflowId || null,
   workflowName: run.workflowName,
   startedBy: run.startedBy,
   status: run.status,
@@ -95,12 +96,17 @@ export function withRun<T>(uid: string, id: string, change: (run: WorkflowRun | 
 
 /**
  * Save a new run. Runs of the same workflow still going or waiting are cancelled ("Replaced by
- * a newer run"), and only the newest 100 runs kept — all in one transaction.
+ * a newer run"), and only the newest 100 runs kept — all in one transaction, with `also` (e.g.
+ * recording the workflow's schedule slot).
  *
  * For a scheduled run, `scheduledFor` is its slot. If that slot already has a run (another
  * attempt or another server started it), nothing changes and this returns false.
  */
-export async function createRun(uid: string, run: WorkflowRun, { scheduledFor }: { scheduledFor?: number } = {}): Promise<boolean> {
+export async function createRun(
+  uid: string,
+  run: WorkflowRun,
+  { scheduledFor, also }: { scheduledFor?: number; also?: (tx: Tx) => Promise<unknown> } = {},
+): Promise<boolean> {
   try {
     await transaction(async (tx) => {
       const now = new Date();
@@ -112,6 +118,7 @@ export async function createRun(uid: string, run: WorkflowRun, { scheduledFor }:
         data: { id: run.id, userId: uid, scheduledFor: scheduledFor === undefined ? null : new Date(scheduledFor), ...columns(run) },
       });
       await trim(tx, uid);
+      await also?.(tx);
     });
     return true;
   } catch (err) {
@@ -145,7 +152,9 @@ export async function importRuns(uid: string, runs: WorkflowRun[]): Promise<{ ad
         if (existing.userId !== uid) clashes.push(run.id);
         continue;
       }
-      await tx.workflowRun.create({ data: { id: run.id, userId: uid, scheduledFor: null, ...columns(run) } });
+      // Linked to its workflow only if that's in the table (it may have been deleted since).
+      const workflow = run.workflowId ? await tx.workflow.findFirst({ where: { id: run.workflowId, userId: uid }, select: { id: true } }) : null;
+      await tx.workflowRun.create({ data: { id: run.id, userId: uid, scheduledFor: null, ...columns(run), workflowId: workflow ? run.workflowId : null } });
       added++;
     }
     await trim(tx, uid);

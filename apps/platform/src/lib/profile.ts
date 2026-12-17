@@ -2,15 +2,58 @@
 
 import "./storage-rename";
 import { useCallback, useEffect, useState } from "react";
-import { markChanged } from "./sync";
+import { withBase } from "@/lib/base-path";
 import type { CareerProfile } from "./types";
 
 /**
- * The career profile: kept in this browser's localStorage and mirrored to your account
- * (see sync.ts), so it follows you to other devices.
+ * The career profile: kept in your account (the server's tables: the profile, and your skills
+ * as their own rows), with a copy in this browser to show instantly. Saving updates the copy
+ * and sends it to the server; the server's profile is the one workflows and other devices use.
  */
 const KEY = "offerloop.profile.v1";
 const EVENT = "offerloop:profile";
+
+/** Replace this browser's copy without telling the server (it came from the server). */
+function writeLocal(profile: CareerProfile | null) {
+  try {
+    if (profile) localStorage.setItem(KEY, JSON.stringify(profile));
+    else localStorage.removeItem(KEY);
+  } catch {
+    // Storage blocked (private mode): the session continues without a copy.
+  }
+  window.dispatchEvent(new Event(EVENT));
+}
+
+async function call(init?: RequestInit): Promise<{ profile: CareerProfile | null }> {
+  const res = await fetch(withBase("/api/me/profile"), { cache: "no-store", ...init, headers: { "Content-Type": "application/json", ...init?.headers } });
+  if (!res.ok) throw new Error(`Profile request failed (${res.status})`);
+  return (await res.json()) as { profile: CareerProfile | null };
+}
+
+// Saves go to the server one at a time, in order.
+let queue: Promise<unknown> = Promise.resolve();
+let saves = 0;
+function sendToServer(profile: CareerProfile | null) {
+  const mine = ++saves;
+  queue = queue.then(() =>
+    call(profile ? { method: "PUT", body: JSON.stringify({ profile }) } : { method: "DELETE" }).then(
+      // The saved profile (skills spelled as the catalogue does) — unless a newer save follows.
+      (r) => mine === saves && writeLocal(r.profile),
+      (err) => console.warn("[profile] not saved to your account:", err instanceof Error ? err.message : err),
+    ),
+  );
+}
+
+/**
+ * At sign-in: take the account's profile. If the account has none yet and this browser has
+ * one (from before profiles were kept in the account), it becomes the account's.
+ */
+export async function syncProfile(): Promise<void> {
+  const { profile } = await call();
+  if (profile) return writeLocal(profile);
+  const local = read();
+  if (local) writeLocal((await call({ method: "PUT", body: JSON.stringify({ profile: local }) })).profile);
+}
 
 function read(): CareerProfile | null {
   try {
@@ -32,16 +75,16 @@ export function saveProfile(profile: CareerProfile) {
   } catch {
     // Storage blocked (private mode): the session continues without persistence.
   }
-  markChanged("profile");
   window.dispatchEvent(new Event(EVENT));
+  sendToServer(profile);
 }
 
 export function clearProfile() {
   try {
     localStorage.removeItem(KEY);
   } catch {}
-  markChanged("profile");
   window.dispatchEvent(new Event(EVENT));
+  sendToServer(null);
 }
 
 /** `ready` is false until the first client read, so pages don't flash the wrong state. */

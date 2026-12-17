@@ -1,8 +1,8 @@
-// Server only. The platform's data, one JSON document per person plus a few shared ones —
-// files (<data folder>/…) locally, or rows in Postgres when DATABASE_URL is set (see
-// @offerloop/storage). Keys, in the "platform" namespace:
+// Server only. The platform's data that hasn't moved to its own tables yet: one JSON document
+// per person plus a few shared ones — files (<data folder>/…) locally, or rows in Postgres
+// when DATABASE_URL is set (see @offerloop/storage). Keys, in the "platform" namespace:
 //
-//   users/<uid>/automations      everything one person's automations need (StoreData)
+//   users/<uid>/automations      the Learn list, approval links and the job agent (StoreData)
 //   users/<uid>/learn-notes/<k>  their AI study notes, one per tool (large, so kept apart)
 //   market                       when each role's salary sample last ran — shared by everyone
 //                                (the pay itself is in the salary_observations table)
@@ -12,26 +12,17 @@
 // `uid` is the person's account id ("local" on a one-person install).
 import path from "node:path";
 import { openStorage } from "@offerloop/storage";
-import { storeSaved } from "./automations/schedule-events";
-import type { SearchProfile } from "@/lib/jobs";
 import type { LearnItem } from "@/lib/learn";
-import type { Workflow } from "@/lib/workflow-defs";
 import type { ApprovalLink } from "./approval-links";
-import type { SignalResult } from "./notify/signal";
 
+/**
+ * One person's document. What used to be here and now has a table (workflows, seen jobs, the
+ * profile, Signal and AI settings, runs, the apply queue) stays in the document as it was,
+ * untouched and unread, until it's removed on purpose: see OldUserData.
+ */
 export interface StoreData {
-  profile?: SearchProfile;
-  workflows: Workflow[];
-  /** Per workflow: job ids already reported, so a daily run only shows what's new. */
-  seenJobs: Record<string, string[]>;
   /** Tools the approved jobs ask for that aren't on the profile yet (see lib/learn.ts). */
   learning: LearnItem[];
-  /** Signal alerts: CallMeBot account id and key (the key encrypted, see secret-box.ts). */
-  signal?: { phone: string; keyBox: string; savedAt: string };
-  /** The AI key automations tailor resumes with (the key encrypted, see secret-box.ts). */
-  ai?: { provider: string; model: string; keyBox: string; savedAt: string };
-  /** How the last Signal message went (shown on the Automations page). */
-  signalLast?: SignalResult;
   /** One-tap approve/skip links sent in Signal messages (hashes only). */
   approvalLinks: ApprovalLink[];
   /** The job agent's key, stored only as a hash. */
@@ -44,13 +35,24 @@ export interface StoreData {
   };
 }
 
+/** What a person's document held before those parts got tables (copied in by data-migrations.ts). */
+export interface OldUserData {
+  profile?: import("@/lib/jobs").SearchProfile;
+  workflows?: import("@/lib/workflow-defs").Workflow[];
+  seenJobs?: Record<string, string[]>;
+  signal?: { phone: string; keyBox: string; savedAt: string };
+  ai?: { provider: string; model: string; keyBox: string; savedAt: string };
+  signalLast?: import("./notify/signal").SignalResult;
+  runs?: import("@/lib/workflow-defs").WorkflowRun[];
+  applyQueue?: import("@/lib/apply-queue").ApplyItem[];
+}
+
 /** Shared by everyone: when each role's wide salary sample last ran. (The pay data itself is in the salary_observations table.) */
 export interface MarketData {
   /** Per role keyword: when its wide salary sample last ran. */
   marketScans: Record<string, string>;
 }
 
-const MAX_SEEN = 3000;
 
 const dir = () => process.env.OFFERLOOP_DATA_DIR || process.env.JOBSWITCH_DATA_DIR || path.join(process.cwd(), ".data");
 export const platformStorage = () => openStorage({ fileRoot: dir(), namespace: "platform" });
@@ -77,7 +79,7 @@ function serialized<T>(key: string, work: () => Promise<T>): Promise<T> {
 
 /* ── One person's automations ─────────────────────────── */
 
-const empty = (): StoreData => ({ workflows: [], seenJobs: {}, learning: [], approvalLinks: [] });
+const empty = (): StoreData => ({ learning: [], approvalLinks: [] });
 
 // On a one-person install, the data from before accounts moves to the local user on first use.
 let localAdopted: Promise<void> | null = null;
@@ -94,8 +96,8 @@ type OldFields = { salaryObservations?: unknown; marketScans?: unknown };
 
 /**
  * A saved document as StoreData (older documents may still carry the shared market fields).
- * Data that has moved to a table (runs, the apply queue) stays in the document as it was, untouched
- * and unread, until it's removed on purpose — see scripts/copy-kv-to-tables.ts.
+ * Data that has moved to a table stays in the document as it was, untouched and unread, until
+ * it's removed on purpose — copied into the tables by data-migrations.ts.
  */
 function fromSaved(saved: (Partial<StoreData> & OldFields) | null): StoreData {
   const { salaryObservations: _s, marketScans: _m, ...mine } = saved ?? {};
@@ -115,15 +117,8 @@ async function load(uid: string): Promise<StoreData> {
   }
 }
 
-function trim(data: StoreData) {
-  for (const id of Object.keys(data.seenJobs)) data.seenJobs[id] = data.seenJobs[id].slice(-MAX_SEEN);
-}
-
 async function save(uid: string, data: StoreData) {
-  trim(data);
   await platformStorage().set(userKey(uid, "automations"), data);
-  // Let the scheduler re-plan this person's timers from what was just saved (no extra read).
-  storeSaved(uid, data);
 }
 
 /** Read one person's data. */

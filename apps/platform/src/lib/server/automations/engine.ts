@@ -3,10 +3,11 @@
 //
 // Each step is: claim it (a short transaction on the run's row) → do the work (slow, outside any
 // transaction, so progress checks never wait behind a 10-second job search) → record the result
-// (another short transaction). Runs live in the workflow_runs table; the workflow, profile and
-// settings they use are still in the person's document (offerloop_kv) until those move too.
+// (another short transaction). Runs, workflows, the profile, settings and the Tracker are in
+// their tables; the Learn list, approval links and the job agent's key are still in the
+// person's document (offerloop_kv) until those move too.
 import { formatSalary, insightsFor, type JobInsights } from "@/lib/company-info";
-import { scoreJob, type ScoredJob, type SearchProfile } from "@/lib/jobs";
+import { scoreJob, toSearchProfile, type ScoredJob, type SearchProfile } from "@/lib/jobs";
 import { DAILY_APPLY_LIMIT, hiristIdOf } from "@/lib/apply-queue";
 import { approvalMessage, shortApprovalMessage } from "@/lib/approval-message";
 import { addToLearn } from "@/lib/learn";
@@ -20,10 +21,15 @@ import { bandPosition, recommendAsk, type MarketRange } from "@/lib/salary";
 import { ImportError, importJob } from "../jobs/import";
 import { salaryMarket } from "../jobs/market";
 import { searchJobs } from "../jobs/search";
-import { enqueueJobs, handledHiristIds, markSynced } from "../repos/apply-queue";
+import { enqueueJobs, handledHiristIds } from "../repos/apply-queue";
 import { newId } from "../repos/ids";
+import { getProfile } from "../repos/profiles";
 import { createRun, getRun, runningRuns, withRun } from "../repos/runs";
-import { indexSet, readStore, updateStore, type StoreData } from "../store";
+import { getSettings, setSignalLast } from "../repos/settings";
+import { addRunJobs, syncAgentResults } from "../repos/tracker";
+import { addSeenJobs, getWorkflow, markScheduled, seenJobIds } from "../repos/workflows";
+import { transaction } from "@offerloop/database";
+import { indexSet, readStore, updateStore } from "../store";
 import { runCrashed } from "./schedule-events";
 import { configuredSite } from "../public-url";
 
@@ -32,8 +38,6 @@ interface StepOutcome {
   message: string;
   /** Changes to save with the result, in the same transaction (the run's row is locked). May return the final message. */
   apply?: (run: WorkflowRun, tx: Tx) => string | void | Promise<string | void>;
-  /** Changes to the person's document once the result is saved (it's in offerloop_kv, outside that transaction). */
-  remember?: (data: StoreData) => void;
 }
 
 interface StepContext {
@@ -124,11 +128,10 @@ async function runStep(step: WorkflowStep, ctx: StepContext): Promise<StepOutcom
           (alreadyHandled ? ` Hid ${plural(alreadyHandled, "job")} you've already applied to or queued.` : "") +
           (result.hiddenCount ? ` ${plural(result.hiddenCount, "job")} left out for your deal-breakers.` : "") +
           (failed ? ` ${plural(failed, "source")} didn't respond.` : ""),
-        apply: (r) => void (r.jobs = picked),
-        // Seen jobs aren't reported as new next time. (If the server stops right between the two
-        // saves, the next run may show these jobs as new once more: harmless.)
-        remember: (data) => {
-          data.seenJobs[run.workflowId] = [...new Set([...(data.seenJobs[run.workflowId] ?? []), ...picked.map((j) => j.id)])];
+        // Seen jobs aren't reported as new next time (saved with the run, in one transaction).
+        apply: async (r, tx) => {
+          r.jobs = picked;
+          if (run.workflowId) await addSeenJobs(run.workflowId, picked.map((j) => j.id), tx);
         },
       };
     }
@@ -200,10 +203,14 @@ async function runStep(step: WorkflowStep, ctx: StepContext): Promise<StepOutcom
       const ids = jobs.map((j) => j.id);
       return {
         status: "done",
-        message: `${plural(jobs.length, "job")} queued for your Tracker. They appear the next time Offerloop is open.`,
-        apply: (r) => {
+        message: `${plural(jobs.length, "job")} added to your Tracker.`,
+        // On the Tracker in the same transaction as the step's result: both happen, or neither.
+        apply: async (r, tx) => {
+          const added = await addRunJobs(ctx.uid, jobs.map((j) => ({ title: j.title, company: j.company, url: j.url, source: j.source, score: j.score })), r.workflowName, tx);
           r.trackerJobIds = ids;
-          r.trackerApplied = false;
+          r.trackerApplied = true;
+          const already = jobs.length - added;
+          return `${plural(added, "job")} added to your Tracker${already ? ` (${already} ${already === 1 ? "was" : "were"} on it already)` : ""}.`;
         },
       };
     }
@@ -427,11 +434,12 @@ async function advance(uid: string, runId: string): Promise<void> {
 
 async function advanceSteps(uid: string, runId: string): Promise<void> {
   for (;;) {
-    // What the step needs from the person's document, and the Hirist jobs already queued or
-    // done (so a search doesn't offer them again). Read before claiming: nothing is locked meanwhile.
-    const [data, handled] = await Promise.all([readStore(uid), handledHiristIds(uid)]);
+    // What the step needs: the profile, settings, the job agent (in the person's document), and
+    // the Hirist jobs already queued or done (so a search doesn't offer them again). Read before
+    // claiming: nothing is locked meanwhile.
+    const [data, handled, profile, settings] = await Promise.all([readStore(uid), handledHiristIds(uid), getProfile(uid), getSettings(uid)]);
     // 1. Claim the next step.
-    const claim = await withRun(uid, runId, (run) => {
+    const claim = await withRun(uid, runId, async (run, tx) => {
       if (!run || run.status !== "running") return null;
       const state = run.steps[run.cursor];
       if (!state) {
@@ -440,12 +448,12 @@ async function advanceSteps(uid: string, runId: string): Promise<void> {
       }
       state.status = "running";
       state.startedAt = new Date().toISOString();
-      const workflow = data.workflows.find((w) => w.id === run.workflowId);
+      const workflow = run.workflowId ? await getWorkflow(uid, run.workflowId, tx) : null;
       const step: WorkflowStep = workflow?.steps.find((s) => s.uid === state.uid) ?? { uid: state.uid, actionId: state.actionId, settings: {} };
       let llm: LlmConfig | null = null;
       if (step.actionId === "resume.tailor") {
         try {
-          llm = automationLlm(data);
+          llm = automationLlm(settings);
         } catch (err) {
           console.warn("[automations] couldn't read the AI key:", err instanceof Error ? err.message : err);
         }
@@ -454,8 +462,8 @@ async function advanceSteps(uid: string, runId: string): Promise<void> {
         uid,
         llm,
         run: structuredClone(run),
-        profile: data.profile,
-        seenJobIds: [...(data.seenJobs[run.workflowId] ?? [])],
+        profile: profile ? toSearchProfile(profile) : undefined,
+        seenJobIds: run.workflowId && step.actionId === "jobs.find" ? await seenJobIds(run.workflowId, tx) : [],
         handledHiristIds: handled,
         agentConnected: Boolean(data.agent),
       };
@@ -498,7 +506,6 @@ async function advanceSteps(uid: string, runId: string): Promise<void> {
       return { more: true };
     });
     if (!recorded) return;
-    if (outcome?.remember && failure === null) await updateStore(uid, outcome.remember);
     // Waiting for you: say so on Signal too (when it's set up), so you can approve from your phone.
     if (recorded.waiting) {
       const waiting = await approvalLinksFor(uid, recorded.waiting);
@@ -512,9 +519,9 @@ async function advanceSteps(uid: string, runId: string): Promise<void> {
  * A run now waiting for approval: make its one-tap approve links (kept in the person's document)
  * — only when Signal is set up, since the links go in the Signal message.
  */
-function approvalLinksFor(uid: string, run: WorkflowRun): Promise<Waiting> {
+async function approvalLinksFor(uid: string, run: WorkflowRun): Promise<Waiting> {
+  const creds = signalCreds(await getSettings(uid));
   return updateStore(uid, (data) => {
-    const creds = signalCreds(data);
     let links: MadeLinks | undefined;
     if (creds && run.jobs.length) {
       const made = makeApprovalLinks(data.approvalLinks, run);
@@ -530,9 +537,9 @@ export async function resendApproval(uid: string, runId: string): Promise<Signal
   const site = siteUrl();
   const run = await getRun(uid, runId);
   if (!run || run.status !== "waiting_approval") throw new StepFailure("That run isn't waiting for approval any more.");
+  const creds = signalCreds(await getSettings(uid));
+  if (!creds) throw new StepFailure("Signal isn't set up yet: add your CallMeBot details first.");
   const made = await updateStore(uid, (data) => {
-    const creds = signalCreds(data);
-    if (!creds) throw new StepFailure("Signal isn't set up yet: add your CallMeBot details first.");
     const { links, made } = makeApprovalLinks(data.approvalLinks, run);
     data.approvalLinks = links;
     return { links: made, creds };
@@ -568,8 +575,11 @@ function notifyWaiting(uid: string, creds: SignalCreds, run: WorkflowRun, links?
   const site = siteUrl();
   if (!site) {
     // Without the site's address the links can't be built; say so where it's visible.
-    void updateStore(uid, (d) => {
-      d.signalLast = { ok: false, at: new Date().toISOString(), kind: "approval", detail: "Not sent: the site's address isn't known. Add PUBLIC_URL (e.g. https://offerloop-xxxx.onrender.com) in Render → Environment." };
+    void setSignalLast(uid, {
+      ok: false,
+      at: new Date().toISOString(),
+      kind: "approval",
+      detail: "Not sent: the site's address isn't known. Add PUBLIC_URL (e.g. https://offerloop-xxxx.onrender.com) in Render → Environment.",
     }).catch(() => {});
     return;
   }
@@ -610,7 +620,7 @@ function newRun(workflow: Workflow, startedBy: WorkflowRun["startedBy"], input: 
  * replaces one of the same workflow still in progress or waiting, so stale approvals don't pile up.
  */
 export async function startRun(uid: string, workflowId: string, startedBy: WorkflowRun["startedBy"], input: { jobUrl?: string } = {}): Promise<WorkflowRun> {
-  const workflow = (await readStore(uid)).workflows.find((w) => w.id === workflowId);
+  const workflow = await getWorkflow(uid, workflowId);
   if (!workflow) throw new StepFailure("That workflow doesn't exist any more.");
   if (!workflow.steps.length) throw new StepFailure("This workflow has no steps yet.");
   const run = newRun(workflow, startedBy, input);
@@ -629,22 +639,18 @@ export type ScheduledStart =
 /**
  * Create the run for one schedule slot (without starting its steps). The database allows one
  * run per workflow per slot, so a retry, a restart or a second server can never start it twice.
- * The workflow's lastScheduledFor (in the person's document) is then set too: a hint that lets
- * the scheduler skip the slot without asking the database. If the server stops between the
- * two, the next attempt finds the slot's run, says "already" and sets the hint.
+ * The workflow's lastScheduledFor is set in the same transaction: a hint that lets the
+ * scheduler skip the slot without asking about runs.
  */
 export async function createScheduledRun(uid: string, workflowId: string, slot: number): Promise<ScheduledStart> {
-  const workflow = (await readStore(uid)).workflows.find((w) => w.id === workflowId);
+  const workflow = await getWorkflow(uid, workflowId);
   if (!workflow || !workflow.enabled || workflow.trigger.kind === "manual" || !workflow.steps.length) return { status: "skipped" };
   const last = workflow.lastScheduledFor ? Date.parse(workflow.lastScheduledFor) : NaN;
   if (Number.isFinite(last) && last >= slot) return { status: "already" };
   const run = newRun(workflow, "schedule", {});
-  const created = await createRun(uid, run, { scheduledFor: slot });
-  await updateStore(uid, (data) => {
-    const w = data.workflows.find((x) => x.id === workflowId);
-    const seen = w?.lastScheduledFor ? Date.parse(w.lastScheduledFor) : NaN;
-    if (w && !(Number.isFinite(seen) && seen >= slot)) w.lastScheduledFor = new Date(slot).toISOString();
-  });
+  const created = await createRun(uid, run, { scheduledFor: slot, also: (tx) => markScheduled(tx, uid, workflowId, slot) });
+  // Already there (made before the hint was kept with the run, say): set the hint now.
+  if (!created) await transaction((tx) => markScheduled(tx, uid, workflowId, slot));
   return created ? { status: "started", run } : { status: "already" };
 }
 
@@ -683,16 +689,23 @@ export async function cancelRun(uid: string, runId: string): Promise<void> {
   });
 }
 
-/** The browser has added a run's jobs to the Tracker. */
+/**
+ * Put a run's jobs on the Tracker if they aren't yet: runs from before the server did this
+ * itself waited for the browser to do it. Once only (the run's row is locked meanwhile).
+ */
 export async function markTrackerApplied(uid: string, runId: string): Promise<void> {
-  await withRun(uid, runId, (run) => {
-    if (run) run.trackerApplied = true;
+  await withRun(uid, runId, async (run, tx) => {
+    if (!run || run.trackerApplied || !run.trackerJobIds?.length) return;
+    const ids = new Set(run.trackerJobIds);
+    const jobs = run.jobs.filter((j) => ids.has(j.id)).map((j) => ({ title: j.title, company: j.company, url: j.url, source: j.source, score: j.score }));
+    await addRunJobs(uid, jobs, run.workflowName, tx);
+    run.trackerApplied = true;
   });
 }
 
-/** The browser has put these Hirist apply results on the Tracker. */
+/** Put these finished Hirist apply results on the Tracker, if they aren't yet. */
 export async function markApplySynced(uid: string, itemIds: string[]): Promise<void> {
-  await markSynced(uid, itemIds);
+  await syncAgentResults(uid, itemIds);
 }
 
 /** Longer than any step may run (STEP_TIME_LIMIT_MS): one "running" this long was cut off. */

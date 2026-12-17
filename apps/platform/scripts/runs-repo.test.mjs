@@ -3,7 +3,7 @@
 // approval" to queued Hirist applications with the queue and the run saved together.
 import assert from "node:assert/strict";
 import { after, before, test } from "node:test";
-import { skipWithoutDb, useTestDatabase } from "./test-db.mjs";
+import { addUsers, addWorkflow, skipWithoutDb, useTestDatabase } from "./test-db.mjs";
 
 let runs, engine, store, queue;
 before(async () => {
@@ -37,6 +37,13 @@ const run = (over = {}) => ({
 });
 const hiristJob = (k) => ({ id: `Hirist:${k}`, title: `Job ${k}`, company: "Acme", location: "Pune", url: `https://www.hirist.tech/j/job-${k}`, score: 80, source: "Hirist", isNew: true, flags: [], missing: ["Rust"] });
 
+/** A member with these workflows (runs point to both). */
+async function person(u, ...workflowIds) {
+  await addUsers(u);
+  for (const id of workflowIds) await addWorkflow(u, id, { name: "Daily" });
+  return u;
+}
+
 /** Wait until the run stops moving (the engine works in the background). */
 async function settled(u, id) {
   for (let i = 0; i < 100; i++) {
@@ -49,7 +56,7 @@ async function settled(u, id) {
 
 test("a run reads back exactly as it was saved, optional fields included", opts, async () => {
   await useTestDatabase();
-  const u = uid();
+  const u = await person(uid(), "wf1", "wf2", "wf3");
   const full = run({
     status: "waiting_approval",
     finishedAt: new Date().toISOString(),
@@ -71,7 +78,7 @@ test("a run reads back exactly as it was saved, optional fields included", opts,
 
 test("a new run replaces the workflow's run still going, and only the newest 100 are kept", opts, async () => {
   await useTestDatabase();
-  const u = uid();
+  const u = await person(uid(), "wf1", "wf2", "wf3");
   const first = run({ status: "waiting_approval" });
   await runs.createRun(u, first);
   const second = run({ startedAt: new Date(Date.parse(first.startedAt) + 1000).toISOString() });
@@ -89,7 +96,7 @@ test("a new run replaces the workflow's run still going, and only the newest 100
 
 test("one schedule slot gets one run, even from two servers at the same moment", opts, async () => {
   await useTestDatabase();
-  const u = uid();
+  const u = await person(uid(), "wf1", "wf2", "wf3");
   const slot = Date.UTC(2026, 11, 2, 3, 30);
   const earlier = run({ status: "waiting_approval" });
   await runs.createRun(u, earlier);
@@ -102,7 +109,7 @@ test("one schedule slot gets one run, even from two servers at the same moment",
 
 test("changes to one run at the same moment are all kept (the row is locked)", opts, async () => {
   await useTestDatabase();
-  const u = uid();
+  const u = await person(uid(), "wf1", "wf2", "wf3");
   const r = run();
   await runs.createRun(u, r);
   await Promise.all(
@@ -118,10 +125,7 @@ test("changes to one run at the same moment are all kept (the row is locked)", o
 
 test("approve → the Hirist step queues the jobs with the run → summary → completed", opts, async () => {
   await useTestDatabase();
-  const u = uid();
-  await store.updateStore(u, (d) => {
-    d.workflows = [{ id: "wf1", name: "Daily", trigger: { kind: "manual" }, enabled: true, steps: [] }];
-  });
+  const u = await person(uid(), "wf1", "wf2", "wf3");
   const r = run({
     status: "waiting_approval",
     jobs: [hiristJob(1), hiristJob(2), hiristJob(3)],
@@ -148,7 +152,7 @@ test("approve → the Hirist step queues the jobs with the run → summary → c
 
 test("cancel while waiting; a cancelled run can't be approved", opts, async () => {
   await useTestDatabase();
-  const u = uid();
+  const u = await person(uid(), "wf1", "wf2", "wf3");
   const r = run({ status: "waiting_approval", jobs: [hiristJob(1)], steps: [{ uid: "a", actionId: "workflow.approval", status: "waiting" }] });
   await runs.createRun(u, r);
   await engine.cancelRun(u, r.id);
@@ -158,7 +162,7 @@ test("cancel while waiting; a cancelled run can't be approved", opts, async () =
 
 test("a run cut off by a restart is picked up once, then failed if cut off again", opts, async () => {
   await useTestDatabase();
-  const u = uid();
+  const u = await person(uid(), "wf1", "wf2", "wf3");
   const longAgo = new Date(Date.now() - 10 * 60_000).toISOString();
   const r = run({ startedAt: longAgo, steps: [{ uid: "s1", actionId: "workflow.summary", status: "running", startedAt: longAgo }] });
   await runs.createRun(u, r);
@@ -182,8 +186,8 @@ test("a run cut off by a restart is picked up once, then failed if cut off again
 
 test("copying old runs in is safe to repeat, and never takes another person's run id", opts, async () => {
   await useTestDatabase();
-  const a = uid();
-  const b = uid();
+  const a = await person(uid(), "wf1");
+  const b = await person(uid());
   const shared = run();
   assert.deepEqual(await runs.importRuns(a, [shared, run()]), { added: 2, clashes: [] });
   assert.deepEqual(await runs.importRuns(a, [shared]), { added: 0, clashes: [] });

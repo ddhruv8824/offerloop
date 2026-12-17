@@ -3,12 +3,12 @@
 // is used if the host set one.
 import { LlmConfigError, PROVIDERS, resolveConfig, type LlmConfig, type ProviderId } from "@offerloop/resume-studio/server";
 import { open } from "./secret-box";
-import type { StoreData } from "./store";
+import type { Settings } from "./repos/settings";
 
 export const isProvider = (id: string): id is ProviderId => id in PROVIDERS;
 
 /** The saved provider, model and key, ready to use — or null when there's no usable key. */
-export function automationLlm(data: Pick<StoreData, "ai">): LlmConfig | null {
+export function automationLlm(data: Pick<Settings, "ai">): LlmConfig | null {
   const saved = data.ai;
   try {
     if (saved) {

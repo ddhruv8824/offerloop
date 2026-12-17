@@ -4,7 +4,7 @@ import { useCallback, useEffect, useState } from "react";
 import { CheckCircle2, FlaskConical, Loader2, Mail, RefreshCw, ShieldCheck, Unplug } from "lucide-react";
 import { Badge, Button, Card } from "@/components/ui";
 import { rememberInboxAccount } from "@/lib/gmail-link";
-import { applyDetections, companiesToWatch, type InboxDetection, type ScanSummary, type TrackerCard } from "@/lib/tracker";
+import { companiesToWatch, takeScanResult, type ScanSummary, type TrackerCard, type TrackerState } from "@/lib/tracker";
 import { cn } from "@/lib/utils";
 import { BASE_PATH, withBase } from "@/lib/base-path";
 
@@ -59,13 +59,13 @@ export function InboxPanel({ cards, processed, lastScanAt }: { cards: TrackerCar
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ companies: companiesToWatch(cards), days: 30, skip: processed, sample }),
         });
-        const data = (await res.json()) as { checked?: number; checkedIds?: string[]; detections?: InboxDetection[]; error?: string };
+        const data = (await res.json()) as { checked?: number; summary?: ScanSummary; tracker?: TrackerState; error?: string };
         if (!res.ok) {
           setMessage({ tone: "danger", text: data.error ?? "Couldn't check the inbox." });
           if (res.status === 401) void loadStatus();
           return;
         }
-        const summary = applyDetections(data.detections ?? [], data.checkedIds ?? []);
+        const summary = takeScanResult(data);
         setMessage({ tone: summary.moved || summary.suggested ? "success" : "info", text: (sample ? "Sample inbox: " : "") + describe(summary, data.checked ?? 0) });
       } catch {
         setMessage({ tone: "danger", text: "Couldn't reach the server." });

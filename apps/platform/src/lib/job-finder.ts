@@ -2,7 +2,7 @@
 
 import "./storage-rename";
 import { useCallback, useEffect, useRef, useState } from "react";
-import type { ScoredJob, SearchProfile } from "./jobs";
+import { toSearchProfile, type ScoredJob } from "./jobs";
 import type { MarketRange } from "./salary";
 import type { CareerProfile } from "./types";
 import { withBase } from "@/lib/base-path";
@@ -20,17 +20,7 @@ export interface JobSearchResult {
   fetchedAt: string;
 }
 
-export function toSearchProfile(p: CareerProfile): SearchProfile {
-  return {
-    targetRole: p.targetRole,
-    skills: p.skills,
-    locations: p.locations,
-    experienceYears: p.experienceYears,
-    minSalaryLpa: p.minSalaryLpa,
-    currentCtcLpa: p.currentCtcLpa,
-    dealBreakers: p.dealBreakers,
-  };
-}
+export { toSearchProfile };
 
 const RESULT_KEY = "offerloop.jobs.result.v1";
 const SEEN_KEY = "offerloop.jobs.seen.v1";

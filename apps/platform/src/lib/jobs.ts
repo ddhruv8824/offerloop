@@ -49,6 +49,27 @@ export interface SearchProfile {
   dealBreakers: string[];
 }
 
+/** The parts of a career profile job matching uses. */
+export function toSearchProfile(p: {
+  targetRole: string;
+  skills: string[];
+  locations: string[];
+  experienceYears: number;
+  minSalaryLpa?: number;
+  currentCtcLpa?: number;
+  dealBreakers: string[];
+}): SearchProfile {
+  return {
+    targetRole: p.targetRole,
+    skills: p.skills,
+    locations: p.locations,
+    experienceYears: p.experienceYears,
+    minSalaryLpa: p.minSalaryLpa,
+    currentCtcLpa: p.currentCtcLpa,
+    dealBreakers: p.dealBreakers,
+  };
+}
+
 /** One area of the fit breakdown (skills, role, experience, location, pay). */
 export interface FitArea {
   key: "skills" | "role" | "experience" | "location" | "pay";
