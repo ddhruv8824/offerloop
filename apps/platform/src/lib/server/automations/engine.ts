@@ -10,7 +10,6 @@ import { formatSalary, insightsFor, type JobInsights } from "@/lib/company-info"
 import { scoreJob, toSearchProfile, type ScoredJob, type SearchProfile } from "@/lib/jobs";
 import { DAILY_APPLY_LIMIT, hiristIdOf } from "@/lib/apply-queue";
 import { approvalMessage, shortApprovalMessage } from "@/lib/approval-message";
-import { addToLearn } from "@/lib/learn";
 import { LINK_TTL_MS, linkHash, makeApprovalLinks, type MadeLinks } from "@/lib/server/approval-links";
 import { sendAndRecord, signalCreds, type SignalCreds, type SignalResult } from "@/lib/server/notify/signal";
 import type { Tx } from "@offerloop/database";
@@ -30,6 +29,7 @@ import { addRunJobs, syncAgentResults } from "../repos/tracker";
 import { addSeenJobs, getWorkflow, markScheduled, seenJobIds } from "../repos/workflows";
 import { transaction } from "@offerloop/database";
 import { indexSet, readStore, updateStore } from "../store";
+import { addJobsToLearn } from "../repos/learning";
 import { runCrashed } from "./schedule-events";
 import { configuredSite } from "../public-url";
 
@@ -663,15 +663,14 @@ export async function startScheduledRun(uid: string, workflowId: string, slot: n
 
 /** The user approved some (or none) of the jobs: continue with those. */
 export async function approveRun(uid: string, runId: string, jobIds: string[]): Promise<void> {
-  await withRun(uid, runId, async (run) => {
+  await withRun(uid, runId, async (run, tx) => {
     if (!run || run.status !== "waiting_approval") throw new StepFailure("That run isn't waiting for approval any more.");
     const approved = run.jobs.filter((j) => jobIds.includes(j.id));
     const valid = approved.map((j) => j.id);
     run.approvedJobIds = valid;
-    // The tools these jobs ask for that you don't have yet go on your Learn list (in your
-    // document). Done while the run is locked, so two approvals can't both get through; if
-    // saving the run then failed, the Learn list keeps the new tools — harmless.
-    const toLearn = await updateStore(uid, (data) => addToLearn(data.learning, approved));
+    // The tools these jobs ask for that you don't have yet go on your Learn list, in the same
+    // transaction as the run: both change, or neither.
+    const toLearn = await addJobsToLearn(uid, approved, tx);
     const state = run.steps[run.cursor];
     state.status = "done";
     state.message =

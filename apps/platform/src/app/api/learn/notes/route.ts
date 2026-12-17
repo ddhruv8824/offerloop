@@ -2,7 +2,7 @@ import { NextResponse, type NextRequest } from "next/server";
 import { LlmConfigError, resolveConfig, writeStudyNotes } from "@offerloop/resume-studio/server";
 import type { StudyNotes } from "@/lib/learn";
 import { getProfile } from "@/lib/server/repos/profiles";
-import { readStore, readStudyNotes, saveStudyNotes, updateStore } from "@/lib/server/store";
+import { getLearnItem, getStudyNotes, saveStudyNotes } from "@/lib/server/repos/learning";
 
 import { memberRoute } from "@/lib/server/auth/session";
 
@@ -13,11 +13,8 @@ export const maxDuration = 120;
 /** Saved study notes for one tool: ?key=… (null when none yet). */
 export const GET = memberRoute<NextRequest>(async (req, _ctx, user) => {
   const key = req.nextUrl.searchParams.get("key") ?? "";
-  try {
-    return NextResponse.json({ notes: await readStudyNotes<StudyNotes>(user.id, key) });
-  } catch {
-    return NextResponse.json({ error: "Unknown tool." }, { status: 400 });
-  }
+  if (!key) return NextResponse.json({ error: "Unknown tool." }, { status: 400 });
+  return NextResponse.json({ notes: await getStudyNotes(user.id, key) });
 });
 
 /**
@@ -27,8 +24,7 @@ export const GET = memberRoute<NextRequest>(async (req, _ctx, user) => {
  */
 export const POST = memberRoute<NextRequest>(async (req, _ctx, user) => {
   const body = (await req.json().catch(() => ({}))) as { key?: unknown; knownSkills?: unknown };
-  const data = await readStore(user.id);
-  const item = data.learning.find((i) => i.key === body.key);
+  const item = typeof body.key === "string" && body.key ? await getLearnItem(user.id, body.key) : null;
   if (!item) return NextResponse.json({ error: "That tool isn't on your Learn list." }, { status: 404 });
 
   let cfg;
@@ -62,14 +58,8 @@ export const POST = memberRoute<NextRequest>(async (req, _ctx, user) => {
       similarTo: written.similar_to,
       writtenAt: new Date().toISOString(),
     };
+    // Saved with the tool (a new one becomes "learning"); if it was removed meanwhile, the notes are just shown.
     await saveStudyNotes(user.id, item.key, notes);
-    await updateStore(user.id, (d) => {
-      const it = d.learning.find((i) => i.key === item.key);
-      if (it) {
-        it.notesAt = notes.writtenAt;
-        if (it.status === "new") it.status = "learning";
-      }
-    });
     return NextResponse.json({ notes });
   } catch (err) {
     return NextResponse.json({ error: err instanceof Error ? err.message : "Couldn't write the notes. Try again." }, { status: 502 });

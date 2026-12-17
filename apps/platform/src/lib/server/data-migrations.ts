@@ -8,7 +8,9 @@
 //
 //   cd apps/platform && DATABASE_URL="…" npx tsx scripts/copy-kv-to-tables.ts
 import { database, databaseConfigured } from "@offerloop/database";
+import { copyOldWorkspace, type WorkspaceCopy } from "@offerloop/resume-studio/server";
 import type { ApplyItem } from "@/lib/apply-queue";
+import type { StudyNotes } from "@/lib/learn";
 import type { SalaryObservation } from "@/lib/salary";
 import { startingTracker } from "@/lib/tracker-core";
 import type { CareerProfile } from "@/lib/types";
@@ -16,6 +18,8 @@ import type { WorkflowRun } from "@/lib/workflow-defs";
 import { authMode, LOCAL_USER } from "./auth/config";
 import { oldMembers } from "./auth/members";
 import { importItems } from "./repos/apply-queue";
+import { importDsa } from "./repos/dsa";
+import { importLearning } from "./repos/learning";
 import { importProfile, parseCareerProfile } from "./repos/profiles";
 import { importRuns } from "./repos/runs";
 import { recordObservations } from "./repos/salary";
@@ -186,6 +190,109 @@ export async function validateKeys(): Promise<string[]> {
   return lines;
 }
 
+/* ── Phase 3: Resume Studio, Learn and DSA ────────────────────────────────────────────────── */
+
+export interface StudyCopy {
+  resume: WorkspaceCopy | null;
+  learning: { items: number; notes: number };
+  dsa: number;
+}
+
+/**
+ * Copy one person's Resume Studio workspace (resume, master profile, tailored versions, run
+ * logs, chat), Learn list (with its study notes) and DSA progress from offerloop_kv into the
+ * tables. Only fills what's missing, so running it again changes nothing. Reads offerloop_kv,
+ * never changes it.
+ */
+export async function copyStudyIn(uid: string): Promise<StudyCopy> {
+  const s = platformStorage();
+  const doc = ((await s.get<OldUserData>(`users/${uid}/automations`)) ?? {}) as OldUserData;
+  const learning = await importLearning(uid, Array.isArray(doc.learning) ? doc.learning : [], async (key) => {
+    try {
+      return await s.get<StudyNotes>(`users/${uid}/learn-notes/${key}`);
+    } catch {
+      return null; // a damaged or odd key: the tool is copied without its notes
+    }
+  });
+  const dsa = await importDsa(uid, (await s.get<{ value?: unknown }>(`users/${uid}/docs/dsa`))?.value ?? null);
+  const resume = await copyOldWorkspace(uid, uid);
+  return { resume, learning, dsa };
+}
+
+/**
+ * On a one-person install, Resume Studio kept each browser's workspace under its own random id
+ * (not "local"): the most recently changed one with a resume (that isn't a member's own) becomes
+ * the local user's, if they have none yet. The others stay in offerloop_kv.
+ */
+async function adoptBrowserWorkspace(): Promise<{ from: string; copy: WorkspaceCopy } | null> {
+  const rows = await database().$queryRaw<Array<{ key: string }>>`
+    SELECT key FROM public.offerloop_kv
+    WHERE key LIKE 'redline/workspaces/%/current_resume'
+      AND split_part(key, '/', 3) NOT IN (SELECT id FROM platform.users)
+    ORDER BY updated_at DESC LIMIT 1`;
+  const from = rows[0]?.key.split("/")[2];
+  if (!from) return null;
+  const copy = await copyOldWorkspace(from, LOCAL_USER.id, { onlyIntoEmpty: true });
+  return copy?.resume ? { from, copy } : null;
+}
+
+/** Everyone's Resume Studio, Learn and DSA data (members only). */
+export async function copyStudy(): Promise<string[]> {
+  const members = await userIds();
+  const totals = { resumes: 0, profiles: 0, versions: 0, runs: 0, chatTurns: 0, learn: 0, notes: 0, dsa: 0, dsaPeople: 0 };
+  const addResume = (c: WorkspaceCopy) => {
+    totals.resumes += Number(c.resume);
+    totals.profiles += Number(c.masterProfile);
+    totals.versions += c.versions;
+    totals.runs += c.runs;
+    totals.chatTurns += c.chatTurns;
+    unreadable.push(...c.unreadable);
+  };
+  const unreadable: string[] = [];
+  const failed: string[] = [];
+  const reason = (err: unknown) => (err instanceof Error ? err.message.split("\n")[0].slice(0, 160) : String(err));
+  for (const uid of members) {
+    try {
+      const c = await copyStudyIn(uid);
+      if (c.resume) addResume(c.resume);
+      totals.learn += c.learning.items;
+      totals.notes += c.learning.notes;
+      totals.dsa += c.dsa;
+      if (c.dsa) totals.dsaPeople++;
+    } catch (err) {
+      failed.push(`${uid} (${reason(err)})`);
+    }
+  }
+  const lines: string[] = [];
+  const adopted: string[] = [];
+  if (authMode() === "single") {
+    try {
+      const found = await adoptBrowserWorkspace();
+      if (found) {
+        addResume(found.copy);
+        adopted.push(found.from);
+        lines.push(`resume studio: this browser's workspace ${found.from} became the local user's`);
+      }
+    } catch (err) {
+      failed.push(`local browser workspace (${reason(err)})`);
+    }
+  }
+  const workspaces = await database().$queryRaw<Array<{ key: string }>>`
+    SELECT key FROM public.offerloop_kv WHERE key LIKE 'redline/workspaces/%/current_resume'`;
+  const others = workspaces.map((r) => r.key.split("/")[2]).filter((id) => !members.includes(id) && !adopted.includes(id));
+  return [
+    ...lines,
+    `resume studio: ${totals.resumes} resumes, ${totals.profiles} master profiles, ${totals.versions} tailored versions, ` +
+      `${totals.runs} run logs and ${totals.chatTurns} chat turns copied (existing rows kept)`,
+    `learn: ${totals.learn} tools copied, ${totals.notes} with study notes · dsa: ${totals.dsa} questions for ${totals.dsaPeople} ${totals.dsaPeople === 1 ? "person" : "people"}`,
+    ...(others.length
+      ? [`resume studio: ${others.length} workspaces from browsers before accounts stay in offerloop_kv (each comes in when its browser opens Resume Studio)`]
+      : []),
+    ...(unreadable.length ? [`not copied — damaged, left in offerloop_kv: ${unreadable.join(", ")}`] : []),
+    ...(failed.length ? [`not copied — couldn't read their data (it stays in offerloop_kv): ${failed.join("; ")}`] : []),
+  ];
+}
+
 /**
  * The steps, in order. A name is never reused: a new step gets a new name. (phase1-copy-kv
  * copied runs and the apply queue too when it first ran; those now come with each person's
@@ -196,6 +303,7 @@ export const STEPS: Array<{ name: string; run: () => Promise<string[]> }> = [
   { name: "phase2-users", run: async () => [await copyMembers()] },
   { name: "phase1-copy-kv", run: async () => [await copySalaries()] },
   { name: "phase2-copy-kv", run: async () => [...(await copyPeople()), ...(await validateKeys())] },
+  { name: "phase3-copy-kv", run: copyStudy },
 ];
 
 /** A step started this long ago and never finished was cut off (a restart): another server may take it over. */

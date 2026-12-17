@@ -87,7 +87,9 @@ async function migrate(uid: string): Promise<void> {
   // have: this runs once they're a member, or for the one-person install's user.
   if (moved && databaseConfigured()) {
     if (uid === "local") await (await import("./repos/users")).ensureLocalUser({ id: "local", email: "you@localhost" });
-    await (await import("./data-migrations")).copyPersonIn(uid);
+    const copy = await import("./data-migrations");
+    await copy.copyPersonIn(uid);
+    await copy.copyStudyIn(uid);
   }
 
   await s.set(MARKER, { to: uid, at: new Date().toISOString() } satisfies Marker);

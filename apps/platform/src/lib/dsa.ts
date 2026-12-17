@@ -1,7 +1,7 @@
 "use client";
 
 import "./storage-rename";
-import { markChanged } from "./sync";
+import { withBase } from "@/lib/base-path";
 import { useEffect, useState } from "react";
 
 /**
@@ -192,7 +192,12 @@ export function domainForRole(role?: string) {
   return "must-know";
 }
 
-/* ── Personal progress (this browser) ─────────────────── */
+/* ── Personal progress ─────────────────────────────────── */
+
+// Kept in your account (the dsa_progress table, one row per question). This browser keeps a
+// copy to show instantly: a change shows straight away and is sent to the server; if it can't
+// be saved, the saved progress is shown again (changes need a connection). "Did you solve
+// it?" after opening a question on LeetCode is remembered in this browser only.
 
 export type QuestionStatus = "solved" | "revisit";
 
@@ -206,6 +211,9 @@ interface DsaState {
 const KEY = "offerloop.dsa.v1";
 const EVENT = "offerloop:dsa";
 
+// Used when localStorage is blocked.
+let memory: DsaState | null = null;
+
 function read(): DsaState {
   try {
     const raw = localStorage.getItem(KEY);
@@ -213,18 +221,20 @@ function read(): DsaState {
   } catch {
     // fresh state
   }
-  return { status: {}, saved: [] };
+  return memory ?? { status: {}, saved: [] };
 }
 
-function update(fn: (s: DsaState) => DsaState) {
+function write(state: DsaState) {
+  memory = state;
   try {
-    localStorage.setItem(KEY, JSON.stringify(fn(read())));
+    localStorage.setItem(KEY, JSON.stringify(state));
   } catch {
-    // storage blocked
+    // storage blocked: the page still shows it
   }
-  markChanged("dsa");
   window.dispatchEvent(new Event(EVENT));
 }
+
+const update = (fn: (s: DsaState) => DsaState) => write(fn(read()));
 
 export function useDsa() {
   const [state, setState] = useState<DsaState | null>(null);
@@ -241,6 +251,29 @@ export function useDsa() {
   return state;
 }
 
+/** Fetch the account's progress into this browser (keeping this browser's "did you solve it?"). */
+export async function syncDsa(): Promise<void> {
+  const res = await fetch(withBase("/api/me/dsa"), { cache: "no-store" });
+  if (!res.ok) throw new Error(`DSA progress request failed (${res.status})`);
+  const server = (await res.json()) as Pick<DsaState, "status" | "saved">;
+  update((s) => ({ ...s, status: server.status ?? {}, saved: server.saved ?? [] }));
+}
+
+// Changes go to the server one at a time, in the order they were made.
+let queue: Promise<unknown> = Promise.resolve();
+
+function send(op: { op: "status"; slug: string; status: QuestionStatus | null } | { op: "saved"; slug: string; saved: boolean }) {
+  queue = queue.then(async () => {
+    try {
+      const res = await fetch(withBase("/api/me/dsa"), { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(op) });
+      if (!res.ok) throw new Error(`status ${res.status}`);
+    } catch (err) {
+      console.warn("[dsa] change not saved, showing the saved progress again:", err instanceof Error ? err.message : err);
+      await syncDsa().catch(() => undefined);
+    }
+  });
+}
+
 export function setStatus(slug: string, status: QuestionStatus | null) {
   update((s) => {
     const next = { ...s.status };
@@ -248,10 +281,13 @@ export function setStatus(slug: string, status: QuestionStatus | null) {
     else delete next[slug];
     return { ...s, status: next, lastOpened: s.lastOpened?.slug === slug ? undefined : s.lastOpened };
   });
+  send({ op: "status", slug, status });
 }
 
 export function toggleSaved(slug: string) {
-  update((s) => ({ ...s, saved: s.saved.includes(slug) ? s.saved.filter((x) => x !== slug) : [...s.saved, slug] }));
+  const saved = !read().saved.includes(slug);
+  update((s) => ({ ...s, saved: saved ? [...s.saved, slug] : s.saved.filter((x) => x !== slug) }));
+  send({ op: "saved", slug, saved });
 }
 
 export function markOpened(slug: string) {

@@ -146,8 +146,9 @@ test("approve → the Hirist step queues the jobs with the run → summary → c
   const items = await queue.listQueue(u);
   assert.deepEqual(items.map((i) => i.hiristId).sort(), ["1", "3"]);
   assert.ok(items.every((i) => i.runId === r.id), "linked to the run");
-  // The tools the approved jobs ask for went on the Learn list (the person's document).
-  assert.ok((await store.readStore(u)).learning.some((l) => /rust/i.test(JSON.stringify(l))));
+  // The tools the approved jobs ask for went on the Learn list, with the run.
+  const learning = await import("../src/lib/server/repos/learning.ts");
+  assert.ok((await learning.listLearning(u)).some((l) => /rust/i.test(JSON.stringify(l))));
 });
 
 test("cancel while waiting; a cancelled run can't be approved", opts, async () => {

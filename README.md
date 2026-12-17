@@ -97,12 +97,15 @@ offerloop/
   (`@supabase/ssr`) — email + password, Google, password reset. `src/proxy.ts` keeps the session
   fresh and sends signed-out visitors to `/login`; pages and APIs check **membership** (an
   invite code redeemed, or an admin email) with `requireMember()` / `memberRoute()`.
-- **Per-person data** (`src/lib/server/store.ts`): `users/<uid>/automations` (workflows, runs,
-  Hirist queue, Learn list, Signal settings), `users/<uid>/learn-notes/*`, `users/<uid>/docs/*`
-  (profile, tracker and DSA progress, mirrored from the browser by `src/lib/sync.ts`). Shared:
-  `market` (pay from public postings). Indexes map secrets to their owner:
-  `index/agent-keys/<hash>`, `index/approval-links/<hash>`.
-- **Resume Studio** is pinned to the account's workspace (`handleRedlineRequest(..., { workspace })`).
+- **Per-person data** is in Postgres tables (`shared/database`, schema `platform`), each row
+  tied to the person's user id: profile, settings, workflows and runs, the Tracker, the Hirist
+  queue, Resume Studio (resume, master profile, tailored versions, run and chat logs), the Learn
+  list with its study notes, and DSA progress. The browser keeps copies of the profile, Tracker
+  and DSA progress to show them instantly (`src/lib/sync.ts`). Still in the key/value store
+  (`src/lib/server/store.ts`) until phase 4: approval links and the job agent's key
+  (`users/<uid>/automations`, with `index/agent-keys/<hash>` and `index/approval-links/<hash>`),
+  invites, `market` (when each salary scan ran) and Resume Studio's JD-analysis cache.
+- **Resume Studio** is pinned to the account's workspace, the user id (`handleRedlineRequest(..., { workspace })`).
 - **Old single-user data** moves once (`src/lib/server/legacy.ts`): to the local user on a
   one-person install, then to the first admin who signs in.
 
