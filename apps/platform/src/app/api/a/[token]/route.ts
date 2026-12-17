@@ -3,7 +3,8 @@ import { linkJobIds } from "@/lib/server/approval-links";
 import { lookupApprovalLink } from "@/lib/server/approval-lookup";
 import { approveRun, cancelRun } from "@/lib/server/automations/engine";
 import { publicUrl } from "@/lib/server/public-url";
-import { readStore, updateStore } from "@/lib/server/store";
+import { getRun } from "@/lib/server/repos/runs";
+import { updateStore } from "@/lib/server/store";
 
 export const dynamic = "force-dynamic";
 
@@ -18,7 +19,7 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ tok
   const found = await lookupApprovalLink(token);
   if (!found) return back("gone");
   const { uid, link } = found;
-  const run = (await readStore(uid)).runs.find((r) => r.id === link.runId);
+  const run = await getRun(uid, link.runId);
   if (!run || run.status !== "waiting_approval") return back("gone");
 
   try {

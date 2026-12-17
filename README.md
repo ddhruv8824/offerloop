@@ -67,7 +67,8 @@ Set in `apps/platform/.env.local` locally, or in your host's environment.
 | `ADMIN_EMAILS` | Comma-separated admins: no invite needed, Admin page (invites, members). The first admin to sign in inherits the data from before accounts. |
 | `INVITE_CODES` | Optional codes that always work. Others are made on the Admin page. |
 | `SIGNUP_MODE` | `open` = anyone can sign up. Default: invite-only. |
-| `DATABASE_URL` | Postgres (e.g. Supabase session pooler). Without it, JSON files under `OFFERLOOP_DATA_DIR`. |
+| `DATABASE_URL` | Postgres (e.g. Supabase session pooler). Without it, JSON files under `OFFERLOOP_DATA_DIR` — except automation runs, the Hirist apply queue and salary data, which need the database (`shared/database`). |
+| `DATABASE_POOL_MAX` | Connections the database tables may use per server (default 3). |
 | `PUBLIC_URL` | The site's address (redirects, Signal links). On Render, `RENDER_EXTERNAL_URL` is used. |
 | `SUPPORT_EMAIL` | Contact shown in the privacy policy and terms. |
 | `INBOX_SECRET` | 16+ random characters: encrypts the Gmail cookie and stored secrets (CallMeBot keys). |

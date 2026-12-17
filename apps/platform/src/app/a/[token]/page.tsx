@@ -4,7 +4,7 @@ import { Logo } from "@/components/Logo";
 import { Button, Card } from "@/components/ui";
 import { linkJobIds } from "@/lib/server/approval-links";
 import { lookupApprovalLink } from "@/lib/server/approval-lookup";
-import { readStore } from "@/lib/server/store";
+import { getRun } from "@/lib/server/repos/runs";
 import { withBase } from "@/lib/base-path";
 
 export const dynamic = "force-dynamic";
@@ -43,7 +43,7 @@ export default async function ApprovalLinkPage({
 
   const found = await lookupApprovalLink(token);
   const link = found?.link;
-  const run = found && link ? (await readStore(found.uid)).runs.find((r) => r.id === link.runId) : undefined;
+  const run = found && link ? await getRun(found.uid, link.runId) : null;
   if (!link || !run || run.status !== "waiting_approval") {
     return (
       <Shell>

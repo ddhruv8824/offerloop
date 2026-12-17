@@ -215,7 +215,9 @@ export async function importItems(uid: string, items: ApplyItem[]): Promise<numb
         !RETIRED.includes(item.status) &&
         (await tx.applyQueueItem.findFirst({ where: { userId: uid, hiristId: item.hiristId, status: { notIn: RETIRED as DbStatus[] } }, select: { id: true } }));
       if (exists || clash) continue;
-      await tx.applyQueueItem.create({ data: { id: item.id, ...toColumns(uid, item) } });
+      // Linked to its run only if that run is in the table (old runs may have been trimmed).
+      const run = item.runId ? await tx.workflowRun.findFirst({ where: { id: item.runId, userId: uid }, select: { id: true } }) : null;
+      await tx.applyQueueItem.create({ data: { id: item.id, ...toColumns(uid, item), runId: run ? item.runId : null } });
       added++;
     }
     await trim(tx, uid);

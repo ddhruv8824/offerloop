@@ -69,8 +69,9 @@ model ApplyQueueItem {
   /// Insertion order: claims go oldest first, lists newest first.
   seq             BigInt      @unique @default(autoincrement())
   userId          String      @map("user_id")
-  /// The run that approved it. Set to null when that run is trimmed away (FK added with workflow_runs).
+  /// The run that approved it. Set to null when that run is trimmed away.
   runId           String?     @map("run_id")
+  run             WorkflowRun? @relation(fields: [runId], references: [id], onDelete: SetNull)
   /// Offerloop's job id, e.g. "Hirist:1671060".
   jobId           String      @map("job_id")
   hiristId        String      @map("hirist_id")
@@ -94,5 +95,71 @@ model ApplyQueueItem {
   @@index([userId, claimedAt])
   @@index([userId, updatedAt(sort: Desc)])
   @@map("apply_queue")
+  @@schema("platform")
+}
+
+enum RunStatus {
+  running
+  waiting_approval
+  completed
+  failed
+  cancelled
+
+  @@map("run_status")
+  @@schema("platform")
+}
+
+enum RunStartedBy {
+  schedule
+  manual
+
+  @@map("run_started_by")
+  @@schema("platform")
+}
+
+/// One run of a workflow: its steps, the jobs it found, and where it is. Kept: the newest 100
+/// per user. A step's work happens outside any transaction; claiming a step and recording its
+/// result each lock the run's row (SELECT … FOR UPDATE), so the engine, the user's approve or
+/// cancel, and stuck-run recovery never overwrite each other.
+///
+/// Also in the migration SQL: a partial index on running runs, for stuck-run checks:
+///   (user_id) WHERE status = 'running'
+model WorkflowRun {
+  id             String         @id
+  userId         String         @map("user_id")
+  /// The workflow (still in offerloop_kv; it gets a foreign key when workflows have a table).
+  workflowId     String         @map("workflow_id")
+  workflowName   String         @map("workflow_name")
+  startedBy      RunStartedBy   @map("started_by")
+  /// The schedule slot a scheduled run is for; null for manual runs. Unique per workflow, so
+  /// one slot can never start two runs — even from two servers at once.
+  scheduledFor   DateTime?      @map("scheduled_for") @db.Timestamptz(3)
+  status         RunStatus
+  /// Index of the step to run next.
+  cursor         Int
+  /// Times the run was picked up again after a server restart cut a step off.
+  restarts       Int?
+  startedAt      DateTime       @map("started_at") @db.Timestamptz(3)
+  finishedAt     DateTime?      @map("finished_at") @db.Timestamptz(3)
+  /// For workflows that start from a pasted job link.
+  jobUrl         String?        @map("job_url")
+  error          String?
+  /// RunStep[]: a snapshot, always read and written with the run.
+  steps          Json           @db.JsonB
+  /// RunJob[]: the jobs this run found, as they were then (title, score, insights…).
+  jobs           Json           @db.JsonB
+  /// Job ids the user approved (null until they do: then only these continue).
+  approvedJobIds Json?          @map("approved_job_ids") @db.JsonB
+  /// Job ids the run wants on the Tracker.
+  trackerJobIds  Json?          @map("tracker_job_ids") @db.JsonB
+  trackerApplied Boolean?       @map("tracker_applied")
+  /// TailoredResume[]: resumes the "Tailor my resume" step made.
+  tailored       Json?          @db.JsonB
+  applyQueueItems ApplyQueueItem[]
+
+  @@unique([userId, workflowId, scheduledFor])
+  @@index([userId, startedAt(sort: Desc)])
+  @@index([userId, workflowId, status])
+  @@map("workflow_runs")
   @@schema("platform")
 }

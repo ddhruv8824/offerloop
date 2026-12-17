@@ -11,7 +11,9 @@ import { closeDatabase, database, databaseConfigured } from "@offerloop/database
 import { closeStorage } from "@offerloop/storage";
 import type { ApplyItem } from "@/lib/apply-queue";
 import type { SalaryObservation } from "@/lib/salary";
+import type { WorkflowRun } from "@/lib/workflow-defs";
 import { importItems } from "@/lib/server/repos/apply-queue";
+import { importRuns } from "@/lib/server/repos/runs";
 import { recordObservations } from "@/lib/server/repos/salary";
 import { platformStorage } from "@/lib/server/store";
 
@@ -36,6 +38,24 @@ async function userDocuments(): Promise<Array<{ uid: string; doc: Record<string,
   return rows.map((r) => ({ uid: r.key.split("/")[2], doc: JSON.parse(r.value) as Record<string, unknown> }));
 }
 
+/** Each person's workflow runs (before the queue, so queue items can link to their run). */
+async function copyRuns(docs: Array<{ uid: string; doc: Record<string, unknown> }>): Promise<string> {
+  let found = 0;
+  let copied = 0;
+  const clashes: string[] = [];
+  for (const { uid, doc } of docs) {
+    const runs = Array.isArray(doc.runs) ? (doc.runs as WorkflowRun[]) : [];
+    found += runs.length;
+    const result = await importRuns(uid, runs);
+    copied += result.added;
+    clashes.push(...result.clashes.map((id) => `${uid}:${id}`));
+  }
+  return (
+    `workflow runs: ${found} found in ${docs.length} people's data, ${copied} copied (existing ones kept; newest 100 per person)` +
+    (clashes.length ? `\n  not copied — another person's run has the same id: ${clashes.join(", ")}` : "")
+  );
+}
+
 /** Each person's apply queue. */
 async function copyApplyQueues(docs: Array<{ uid: string; doc: Record<string, unknown> }>): Promise<string> {
   let found = 0;
@@ -52,6 +72,7 @@ async function main() {
   if (!databaseConfigured()) throw new Error("Set DATABASE_URL to the database the site uses.");
   console.log(await copySalaries());
   const docs = await userDocuments();
+  console.log(await copyRuns(docs));
   console.log(await copyApplyQueues(docs));
 }
 

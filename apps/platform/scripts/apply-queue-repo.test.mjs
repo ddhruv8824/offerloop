@@ -5,11 +5,21 @@ import { after, before, test } from "node:test";
 import { skipWithoutDb, useTestDatabase } from "./test-db.mjs";
 
 let repo;
+let runs;
 before(async () => {
   if (skipWithoutDb) return;
   await useTestDatabase();
   repo = await import("../src/lib/server/repos/apply-queue.ts");
+  runs = await import("../src/lib/server/repos/runs.ts");
 });
+
+/** An empty database with the runs the items are queued from (items link to their run). */
+async function fresh() {
+  await useTestDatabase();
+  const r = (id, uid) => ({ id, workflowId: "wf", workflowName: "Daily", startedBy: "manual", status: "running", startedAt: new Date().toISOString(), steps: [], cursor: 0, jobs: [] });
+  await runs.importRuns("u1", [r("run1"), r("run2")]);
+  await runs.importRuns("u2", [r("run3")]);
+}
 after(async () => {
   if (!skipWithoutDb) await (await import("@offerloop/database")).closeDatabase();
 });
@@ -20,7 +30,7 @@ const jobs = (from, count) => Array.from({ length: count }, (_, i) => job(from +
 const opts = { skip: skipWithoutDb };
 
 test("queue, list, claim (oldest first), report — read back exactly as before", opts, async () => {
-  await useTestDatabase();
+  await fresh();
   const added = await repo.enqueueJobs("u1", [job(1), job(2, { resumeVersionId: "v9" }), job(3, { url: "https://acme.com/careers/1", id: "Acme:1" })], run, 15);
   assert.equal(added.added.length, 2);
   assert.equal(added.notHirist.length, 1, "career-page jobs aren't queued");
@@ -41,7 +51,7 @@ test("queue, list, claim (oldest first), report — read back exactly as before"
 });
 
 test("two agent requests at the same moment never get the same job, nor more than 15 in a day", opts, async () => {
-  await useTestDatabase();
+  await fresh();
   await repo.enqueueJobs("u1", jobs(1, 15), run, 15);
   await repo.enqueueJobs("u1", jobs(100, 15), run, 15);
   const results = await Promise.all(Array.from({ length: 6 }, () => repo.claimJobs("u1", 5)));
@@ -51,7 +61,7 @@ test("two agent requests at the same moment never get the same job, nor more tha
 });
 
 test("a Hirist job is never queued twice, even by two runs at once; a removed one can be again", opts, async () => {
-  await useTestDatabase();
+  await fresh();
   const [a, b] = await Promise.all([repo.enqueueJobs("u1", [job(7)], run, 15), repo.enqueueJobs("u1", [job(7)], { id: "run2", workflowName: "Other" }, 15)]);
   assert.equal(a.added.length + b.added.length, 1);
   assert.equal(a.duplicates.length + b.duplicates.length, 1);
@@ -62,7 +72,7 @@ test("a Hirist job is never queued twice, even by two runs at once; a removed on
   assert.ok(await repo.removeItem("u1", item.id));
   assert.equal((await repo.enqueueJobs("u1", [job(7)], run, 15)).added.length, 1, "queued again after removal");
   // Another person may queue the same job.
-  assert.equal((await repo.enqueueJobs("u2", [job(7)], run, 15)).added.length, 1);
+  assert.equal((await repo.enqueueJobs("u2", [job(7)], { id: "run3", workflowName: "Daily" }, 15)).added.length, 1);
   // The database itself refuses a second active item for the same job.
   const { database } = await import("@offerloop/database");
   await assert.rejects(
@@ -72,7 +82,7 @@ test("a Hirist job is never queued twice, even by two runs at once; a removed on
 });
 
 test("the agent can't take a job the user removed, and a taken one can't be removed", opts, async () => {
-  await useTestDatabase();
+  await fresh();
   await repo.enqueueJobs("u1", [job(1), job(2)], run, 15);
   const [second, first] = await repo.listQueue("u1");
   assert.ok(await repo.removeItem("u1", first.id));
@@ -82,7 +92,7 @@ test("the agent can't take a job the user removed, and a taken one can't be remo
 });
 
 test("a claim with no result for 30 minutes is offered again on the next check-in", opts, async () => {
-  await useTestDatabase();
+  await fresh();
   await repo.enqueueJobs("u1", [job(1)], run, 15);
   const t0 = new Date();
   await repo.claimJobs("u1", 1, t0);
@@ -92,7 +102,7 @@ test("a claim with no result for 30 minutes is offered again on the next check-i
 });
 
 test("keeps everything active plus the newest finished items, 300 in all", opts, async () => {
-  await useTestDatabase();
+  await fresh();
   const { database } = await import("@offerloop/database");
   // 305 finished items, written straight in (oldest first).
   for (let i = 0; i < 305; i++) {
@@ -116,5 +126,16 @@ test("copying old data in is exact and safe to repeat", opts, async () => {
   assert.equal(await repo.importItems("u1", old), 2);
   assert.equal(await repo.importItems("u1", old), 0, "again: nothing new");
   const list = await repo.listQueue("u1");
-  assert.deepEqual(list, old);
+  // Run r0 isn't in the table (trimmed long ago, say): the items stay, unlinked.
+  assert.deepEqual(list, old.map((i) => ({ ...i, runId: "" })));
+});
+
+test("a run removed by trimming leaves its queue items in place, unlinked", opts, async () => {
+  await fresh();
+  await repo.enqueueJobs("u1", [job(1)], run, 15);
+  const { database } = await import("@offerloop/database");
+  await database().workflowRun.delete({ where: { id: "run1" } });
+  const [item] = await repo.listQueue("u1");
+  assert.equal(item.hiristId, "1");
+  assert.equal(item.runId, "");
 });

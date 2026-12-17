@@ -15,15 +15,13 @@ import { openStorage } from "@offerloop/storage";
 import { storeSaved } from "./automations/schedule-events";
 import type { SearchProfile } from "@/lib/jobs";
 import type { LearnItem } from "@/lib/learn";
-import type { Workflow, WorkflowRun } from "@/lib/workflow-defs";
+import type { Workflow } from "@/lib/workflow-defs";
 import type { ApprovalLink } from "./approval-links";
 import type { SignalResult } from "./notify/signal";
 
 export interface StoreData {
   profile?: SearchProfile;
   workflows: Workflow[];
-  /** Newest first, capped. */
-  runs: WorkflowRun[];
   /** Per workflow: job ids already reported, so a daily run only shows what's new. */
   seenJobs: Record<string, string[]>;
   /** Tools the approved jobs ask for that aren't on the profile yet (see lib/learn.ts). */
@@ -52,7 +50,6 @@ export interface MarketData {
   marketScans: Record<string, string>;
 }
 
-const MAX_RUNS = 100;
 const MAX_SEEN = 3000;
 
 const dir = () => process.env.OFFERLOOP_DATA_DIR || process.env.JOBSWITCH_DATA_DIR || path.join(process.cwd(), ".data");
@@ -80,7 +77,7 @@ function serialized<T>(key: string, work: () => Promise<T>): Promise<T> {
 
 /* ── One person's automations ─────────────────────────── */
 
-const empty = (): StoreData => ({ workflows: [], runs: [], seenJobs: {}, learning: [], approvalLinks: [] });
+const empty = (): StoreData => ({ workflows: [], seenJobs: {}, learning: [], approvalLinks: [] });
 
 // On a one-person install, the data from before accounts moves to the local user on first use.
 let localAdopted: Promise<void> | null = null;
@@ -97,7 +94,7 @@ type OldFields = { salaryObservations?: unknown; marketScans?: unknown };
 
 /**
  * A saved document as StoreData (older documents may still carry the shared market fields).
- * Data that has moved to a table (the apply queue) stays in the document as it was, untouched
+ * Data that has moved to a table (runs, the apply queue) stays in the document as it was, untouched
  * and unread, until it's removed on purpose — see scripts/copy-kv-to-tables.ts.
  */
 function fromSaved(saved: (Partial<StoreData> & OldFields) | null): StoreData {
@@ -119,7 +116,6 @@ async function load(uid: string): Promise<StoreData> {
 }
 
 function trim(data: StoreData) {
-  data.runs = data.runs.slice(0, MAX_RUNS);
   for (const id of Object.keys(data.seenJobs)) data.seenJobs[id] = data.seenJobs[id].slice(-MAX_SEEN);
 }
 
@@ -144,34 +140,6 @@ export function updateStore<T>(uid: string, change: (data: StoreData) => T | Pro
     const data = await load(uid);
     const result = await change(data);
     await save(uid, data);
-    return result;
-  });
-}
-
-/**
- * Like updateStore, but the write only lands if no other server process wrote this person's
- * data since it was read (else it reads again and re-applies `change`, so `change` must only
- * depend on the data it's given). Used where two servers acting at once would be wrong, e.g.
- * both starting the same scheduled slot while Render runs the old and new server side by side.
- */
-export function updateStoreAtomic<T>(uid: string, change: (data: StoreData) => T | Promise<T>): Promise<T> {
-  return serialized(`user:${uid}`, async () => {
-    await adoptLocal(uid);
-    const written: { data?: StoreData } = {};
-    let result: T;
-    try {
-      result = await platformStorage().update<Partial<StoreData> & OldFields, T>(userKey(uid, "automations"), async (current) => {
-      const data = fromSaved(current);
-      const out = await change(data);
-      trim(data);
-      written.data = data;
-      return { value: data, result: out };
-      });
-    } catch (err) {
-      if (err instanceof SyntaxError) throw damaged(err);
-      throw err;
-    }
-    if (written.data) storeSaved(uid, written.data);
     return result;
   });
 }
