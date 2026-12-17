@@ -11,6 +11,7 @@
 // `uid` is the person's account id ("local" on a one-person install).
 import path from "node:path";
 import { openStorage } from "@offerloop/storage";
+import { syncAfterSave } from "./automations/schedule-index";
 import { trimQueue, type ApplyItem } from "@/lib/apply-queue";
 import type { SearchProfile } from "@/lib/jobs";
 import type { LearnItem } from "@/lib/learn";
@@ -110,7 +111,10 @@ async function save(uid: string, data: StoreData) {
   data.runs = data.runs.slice(0, MAX_RUNS);
   data.applyQueue = trimQueue(data.applyQueue);
   for (const id of Object.keys(data.seenJobs)) data.seenJobs[id] = data.seenJobs[id].slice(-MAX_SEEN);
+  const snapshotAt = Date.now();
   await platformStorage().set(userKey(uid, "automations"), data);
+  // Keep the scheduler's index in step (it never throws: a failure is retried on the next tick).
+  await syncAfterSave(uid, data, snapshotAt);
 }
 
 /** Read one person's data. */

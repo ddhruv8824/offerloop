@@ -557,33 +557,63 @@ function notifyWaiting(uid: string, creds: SignalCreds, run: WorkflowRun, links?
 
 const background = (uid: string, runId: string) => void advance(uid, runId).catch((err) => console.error("[automations] run crashed:", err));
 
+/** Add a new run of this workflow to the data (inside updateStore). */
+function addRun(data: StoreData, workflowId: string, startedBy: WorkflowRun["startedBy"], input: { jobUrl?: string }): WorkflowRun {
+  const workflow = data.workflows.find((w) => w.id === workflowId);
+  if (!workflow) throw new StepFailure("That workflow doesn't exist any more.");
+  if (!workflow.steps.length) throw new StepFailure("This workflow has no steps yet.");
+  // A new run replaces one still in progress or waiting, so stale approvals don't pile up.
+  for (const old of data.runs) {
+    if (old.workflowId === workflowId && (old.status === "waiting_approval" || old.status === "running")) finish(old, "cancelled", "Replaced by a newer run.");
+  }
+  const created: WorkflowRun = {
+    id: newUid(),
+    workflowId,
+    workflowName: workflow.name,
+    startedBy,
+    status: "running",
+    startedAt: new Date().toISOString(),
+    steps: workflow.steps.map<RunStep>((s) => ({ uid: s.uid, actionId: s.actionId, status: "pending" })),
+    cursor: 0,
+    jobUrl: input.jobUrl,
+    jobs: [],
+  };
+  data.runs.unshift(created);
+  return created;
+}
+
 /** Start a run and return straight away; the steps continue in the background. */
 export async function startRun(uid: string, workflowId: string, startedBy: WorkflowRun["startedBy"], input: { jobUrl?: string } = {}): Promise<WorkflowRun> {
-  const run = await updateStore(uid, (data) => {
-    const workflow = data.workflows.find((w) => w.id === workflowId);
-    if (!workflow) throw new StepFailure("That workflow doesn't exist any more.");
-    if (!workflow.steps.length) throw new StepFailure("This workflow has no steps yet.");
-    // A new run replaces one still in progress or waiting, so stale approvals don't pile up.
-    for (const old of data.runs) {
-      if (old.workflowId === workflowId && (old.status === "waiting_approval" || old.status === "running")) finish(old, "cancelled", "Replaced by a newer run.");
-    }
-    const created: WorkflowRun = {
-      id: newUid(),
-      workflowId,
-      workflowName: workflow.name,
-      startedBy,
-      status: "running",
-      startedAt: new Date().toISOString(),
-      steps: workflow.steps.map<RunStep>((s) => ({ uid: s.uid, actionId: s.actionId, status: "pending" })),
-      cursor: 0,
-      jobUrl: input.jobUrl,
-      jobs: [],
-    };
-    data.runs.unshift(created);
-    return created;
-  });
+  const run = await updateStore(uid, (data) => addRun(data, workflowId, startedBy, input));
   background(uid, run.id);
   return run;
+}
+
+export type ScheduledStart =
+  | { status: "started"; run: WorkflowRun }
+  /** This slot's run was already started (by an earlier attempt that then died, say). */
+  | { status: "already" }
+  /** The workflow is gone, off, manual or empty now: nothing to run for this slot. */
+  | { status: "skipped" };
+
+/**
+ * The scheduler's start for one schedule slot. Recording the slot (lastScheduledFor) and
+ * creating the run happen in one document write, so a crash leaves either both or neither:
+ * a retry of the same slot then starts it, or sees it already started — never twice.
+ */
+export function addScheduledRun(data: StoreData, workflowId: string, slot: number): ScheduledStart {
+  const workflow = data.workflows.find((w) => w.id === workflowId);
+  if (!workflow || !workflow.enabled || workflow.trigger.kind === "manual" || !workflow.steps.length) return { status: "skipped" };
+  const last = workflow.lastScheduledFor ? Date.parse(workflow.lastScheduledFor) : NaN;
+  if (Number.isFinite(last) && last >= slot) return { status: "already" };
+  workflow.lastScheduledFor = new Date(slot).toISOString();
+  return { status: "started", run: addRun(data, workflowId, "schedule", {}) };
+}
+
+export async function startScheduledRun(uid: string, workflowId: string, slot: number): Promise<ScheduledStart> {
+  const result = await updateStore(uid, (data) => addScheduledRun(data, workflowId, slot));
+  if (result.status === "started") background(uid, result.run.id);
+  return result;
 }
 
 /** The user approved some (or none) of the jobs: continue with those. */

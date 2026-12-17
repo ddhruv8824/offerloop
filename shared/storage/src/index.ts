@@ -173,6 +173,7 @@ export function databaseStorage(url: string, namespace: string): Storage {
     async get<T>(key: string) {
       const sql = await db();
       const rows = await sql<{ value: string }[]>`select value from offerloop_kv where key = ${full(key)}`;
+      countRead(rows.length ? rows[0].value.length : 0);
       return rows.length ? (JSON.parse(rows[0].value) as T) : null;
     },
 
@@ -205,12 +206,40 @@ export function databaseStorage(url: string, namespace: string): Storage {
       const start = namespace + prefix;
       const rows = await sql<{ key: string; value: string }[]>`
         select key, value from offerloop_kv where key like ${likePrefix(start)} escape '\\'`;
+      for (const r of rows as Iterable<{ value: string }>) countRead(r.value.length);
       return Array.from(rows as Iterable<{ key: string; value: string }>)
         .map((r) => ({ key: r.key.slice(namespace.length), value: r.value }))
         .filter((r) => !r.key.slice(prefix.length).includes("/")) // direct children only
         .map((r) => ({ key: r.key, value: JSON.parse(r.value) as T }));
     },
   };
+}
+
+/**
+ * The shared Postgres.js connection pool, for features that keep a real table next to
+ * offerloop_kv (e.g. the scheduler's index). Null when DATABASE_URL isn't set (file storage).
+ */
+export async function sqlClient(): Promise<Sql | null> {
+  const url = process.env.DATABASE_URL;
+  if (!url) return null;
+  const { sql, ready } = connect(url);
+  await ready;
+  return sql;
+}
+
+// How much document data this process has read from offerloop_kv, to measure database use.
+const stats = ((globalThis as unknown as { __offerloopReadStats?: { reads: number; bytes: number } }).__offerloopReadStats ??= { reads: 0, bytes: 0 });
+function countRead(bytes: number) {
+  stats.reads += 1;
+  stats.bytes += bytes;
+}
+
+/** Documents read from offerloop_kv (and their size in characters) since the last call. */
+export function takeReadStats(): { reads: number; bytes: number } {
+  const taken = { ...stats };
+  stats.reads = 0;
+  stats.bytes = 0;
+  return taken;
 }
 
 /** Close database connections (tests, scripts). */
