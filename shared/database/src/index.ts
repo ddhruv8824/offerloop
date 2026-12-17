@@ -12,7 +12,7 @@ import { Prisma, PrismaClient } from "./generated/client";
 
 export { Prisma, PrismaClient };
 // One line per model.
-export type { ApplyQueueItem, SalaryObservation, WorkflowRun } from "./generated/client";
+export type { ApplyQueueItem, DataMigration, SalaryObservation, WorkflowRun } from "./generated/client";
 export * from "./generated/enums";
 
 /** A transaction's client: what `database().$transaction(async (tx) => …)` hands over. */
