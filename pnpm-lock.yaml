@@ -25,9 +25,6 @@ importers:
       '@offerloop/resume-studio':
         specifier: workspace:*
         version: link:../../modules/resume-studio
-      '@offerloop/storage':
-        specifier: workspace:*
-        version: link:../../shared/storage
       '@supabase/ssr':
         specifier: ^0.12.7
         version: 0.12.7(@supabase/supabase-js@2.118.0)
@@ -98,9 +95,6 @@ importers:
       '@offerloop/database':
         specifier: workspace:*
         version: link:../../shared/database
-      '@offerloop/storage':
-        specifier: workspace:*
-        version: link:../../shared/storage
       '@react-pdf/renderer':
         specifier: ^4.9.0
         version: 4.9.0(react@19.2.4)
@@ -135,9 +129,6 @@ importers:
       '@types/react-dom':
         specifier: ^19
         version: 19.3.0(@types/react@19.3.0)
-      postgres:
-        specifier: 3.4.9
-        version: 3.4.9
       react:
         specifier: 19.2.4
         version: 19.2.4
@@ -215,22 +206,6 @@ importers:
       prisma:
         specifier: ^7.10.0
         version: 7.10.0(@types/react-dom@19.3.0(@types/react@19.3.0))(@types/react@19.3.0)(react-dom@19.2.4(react@19.2.4))(react@19.2.4)(typescript@5.9.3)
-      tsx:
-        specifier: 4.23.15
-        version: 4.23.15
-      typescript:
-        specifier: ^5.9.3
-        version: 5.9.3
-
-  shared/storage:
-    dependencies:
-      postgres:
-        specifier: 3.4.9
-        version: 3.4.9
-    devDependencies:
-      '@types/node':
-        specifier: ^22.20.5
-        version: 22.20.5
       tsx:
         specifier: 4.23.15
         version: 4.23.15
@@ -2147,10 +2122,6 @@ packages:
 
   postgres@3.4.7:
     resolution: {integrity: sha512-Jtc2612XINuBjIl/QTWsV5UvE8UHuNblcO3vVADSrKsrc6RqGX6lOW1cEo3CM2v0XG4Nat8nI+YM7/f26VxXLw==}
-    engines: {node: '>=12'}
-
-  postgres@3.4.9:
-    resolution: {integrity: sha512-GD3qdB0x1z9xgFI6cdRD6xu2Sp2WCOEoe3mtnyB5Ee0XrrL5Pe+e4CCnJrRMnL1zYtRDZmQQVbvOttLnKDLnaw==}
     engines: {node: '>=12'}
 
   prisma@7.10.0:
@@ -4276,8 +4247,6 @@ snapshots:
       xtend: 4.0.2
 
   postgres@3.4.7: {}
-
-  postgres@3.4.9: {}
 
   prisma@7.10.0(@types/react-dom@19.3.0(@types/react@19.3.0))(@types/react@19.3.0)(react-dom@19.2.4(react@19.2.4))(react@19.2.4)(typescript@5.9.3):
     dependencies:

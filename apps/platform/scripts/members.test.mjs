@@ -1,12 +1,9 @@
-// Members are rows in the users table (invite codes are still in the key/value store).
+// Members are rows in the users table; invite codes in invite_codes, codes entered at sign-up
+// in pending_signups.
 import assert from "node:assert/strict";
-import { mkdtempSync } from "node:fs";
-import { tmpdir } from "node:os";
-import path from "node:path";
 import { after, before, test } from "node:test";
 import { skipWithoutDb, useTestDatabase } from "./test-db.mjs";
 
-process.env.OFFERLOOP_DATA_DIR = mkdtempSync(path.join(tmpdir(), "offerloop-members-"));
 process.env.ADMIN_EMAILS = "Owner@Example.com";
 process.env.INVITE_CODES = "FRIENDS2026";
 delete process.env.SIGNUP_MODE;
@@ -19,7 +16,6 @@ before(async () => {
 });
 after(async () => {
   if (skipWithoutDb) return;
-  await (await import("@offerloop/storage")).closeStorage();
   await (await import("@offerloop/database")).closeDatabase();
 });
 const user = (id, email) => ({ id, email });
@@ -61,15 +57,26 @@ test("member list and ids", opts, async () => {
   assert.equal(list.find((x) => x.uid === "u-admin")?.email, "owner@example.com");
 });
 
-test("a member kept where members were before the users table still gets in (and is moved)", opts, async () => {
-  const { openStorage } = await import("@offerloop/storage");
-  const accounts = openStorage({ fileRoot: process.env.OFFERLOOP_DATA_DIR, namespace: "accounts" });
-  await accounts.set("members/u-old", { uid: "u-old", email: "old@example.com", role: "member", joinedAt: "2026-01-02T03:04:05.000Z", invite: "X" });
-  const member = await m.getMember("u-old");
-  assert.equal(member?.email, "old@example.com");
+test("the last use of a code goes to exactly one of two people redeeming at once", opts, async () => {
+  const invite = await m.createInvite("one seat", 1);
+  const results = await Promise.all([
+    m.redeemInvite(user("u-race-1", "race1@example.com"), invite.code),
+    m.redeemInvite(user("u-race-2", "race2@example.com"), invite.code),
+  ]);
+  assert.equal(results.filter((r) => typeof r === "object").length, 1);
+  assert.deepEqual(results.filter((r) => typeof r === "string"), ["That invite code has been used up."]);
   const { database } = await import("@offerloop/database");
-  const row = await database().user.findUnique({ where: { id: "u-old" } });
-  assert.equal(row?.joinedAt.toISOString(), "2026-01-02T03:04:05.000Z");
-  // The old record is left where it was.
-  assert.ok(await accounts.get("members/u-old"));
+  const row = await database().inviteCode.findUnique({ where: { code: invite.code } });
+  assert.equal(row.uses, 1);
+  assert.equal((await m.listInvites()).find((c) => c.code === invite.code)?.uses, 1);
+});
+
+test("a code held for an email is taken once, and stored only by the email's hash", opts, async () => {
+  assert.equal(await m.holdInviteForEmail("twice@example.com", "FRIENDS2026"), null);
+  const { database } = await import("@offerloop/database");
+  const rows = await database().pendingSignup.findMany();
+  assert.ok(rows.every((r) => /^[0-9a-f]{40}$/.test(r.emailHash)));
+  assert.ok(!JSON.stringify(rows).includes("twice@"));
+  const [a, b] = await Promise.all([m.ensureMember(user("u-t1", "twice@example.com")), m.ensureMember(user("u-t2", "twice@example.com"))]);
+  assert.equal([a, b].filter(Boolean).length, 1);
 });

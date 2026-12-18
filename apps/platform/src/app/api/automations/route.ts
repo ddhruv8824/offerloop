@@ -4,7 +4,7 @@ import { listQueue } from "@/lib/server/repos/apply-queue";
 import { hasProfile } from "@/lib/server/repos/profiles";
 import { listRuns } from "@/lib/server/repos/runs";
 import { deleteWorkflow, listWorkflows, saveWorkflow } from "@/lib/server/repos/workflows";
-import { readStore } from "@/lib/server/store";
+import { getAgentStatus } from "@/lib/server/repos/agent-keys";
 
 import { memberRoute } from "@/lib/server/auth/session";
 
@@ -12,16 +12,14 @@ export const dynamic = "force-dynamic";
 
 /** Saved workflows (with when each runs next) and recent runs. */
 export const GET = memberRoute(async (_req, _ctx, user) => {
-  const [data, workflows, runs, profile] = await Promise.all([readStore(user.id), listWorkflows(user.id), listRuns(user.id, 30), hasProfile(user.id)]);
+  const [agent, workflows, runs, profile] = await Promise.all([getAgentStatus(user.id), listWorkflows(user.id), listRuns(user.id, 30), hasProfile(user.id)]);
   return NextResponse.json({
     workflows: workflows.map((wf) => ({ ...wf, nextRunAt: nextRunAt(wf) })),
     runs,
     hasProfile: profile,
     // The latest Hirist applications and whether the job agent is connected (never its key).
     applyQueue: await listQueue(user.id, 60),
-    agent: data.agent
-      ? { connected: true, createdAt: data.agent.createdAt, lastSeenAt: data.agent.lastSeenAt ?? null, problem: data.agent.problem ?? null }
-      : { connected: false },
+    agent: agent ? { connected: true, ...agent } : { connected: false },
     scheduler: schedulerStatus(),
   });
 });

@@ -5,8 +5,8 @@ import { memberRoute } from "@/lib/server/auth/session";
 export const dynamic = "force-dynamic";
 
 /**
- * Bring this browser's Resume Studio workspace (from before accounts, still in the key/value
- * store) into your account: { workspace: "<old id>" }. Only while your account has no resume
+ * Bring this browser's Resume Studio workspace (from before accounts, in offerloop_kv, if that's
+ * still there) into your account: { workspace: "<old id>" }. Only while your account has no resume
  * yet, once; the old workspace is left as it was.
  */
 export const POST = memberRoute(async (req, _ctx, user) => {

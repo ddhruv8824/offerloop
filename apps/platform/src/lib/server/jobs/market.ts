@@ -2,8 +2,7 @@
 // answer "what do roles like this pay?" from them.
 import { locationFit, roleRelevance, type FoundJob, type SearchProfile } from "@/lib/jobs";
 import { marketRange, type MarketRange, type SalaryObservation } from "@/lib/salary";
-import { listObservations, recordObservations } from "../repos/salary";
-import { readMarket, updateMarket } from "../store";
+import { lastMarketScan, listObservations, markMarketScanned, recordObservations } from "../repos/salary";
 import { withStatedSalary } from "./enrich";
 import { hiristSalarySample } from "./providers/hirist";
 
@@ -41,15 +40,15 @@ const sampling = (g.__offerloopMarket ??= new Map());
 /** Run the wide sample for this role if it hasn't run recently. Failures are logged, not thrown. */
 async function refreshSample(role: string): Promise<void> {
   const key = role.trim().toLowerCase();
-  const last = (await readMarket()).marketScans[key];
-  if (last && Date.now() - Date.parse(last) < SAMPLE_EVERY_MS) return;
+  const last = await lastMarketScan(key);
+  if (last && Date.now() - last.getTime() < SAMPLE_EVERY_MS) return;
   let running = sampling.get(key);
   if (!running) {
     running = (async () => {
       try {
         const jobs = await hiristSalarySample(role);
         const kept = await recordSalaries(jobs);
-        await updateMarket((data) => void (data.marketScans[key] = new Date().toISOString()));
+        await markMarketScanned(key);
         console.log(`[market] sampled ${jobs.length} "${role}" postings; ${kept} publish pay`);
       } catch (err) {
         // No timestamp is written, so the next request tries again.

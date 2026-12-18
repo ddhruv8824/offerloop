@@ -1,6 +1,7 @@
-// Server only. The platform's relational database (Prisma), next to the older key/value storage
-// (@offerloop/storage) while features move over. One client — one small connection pool — per
-// server process, made on first use: requests never open their own.
+// Server only. Offerloop's database (Postgres, through Prisma): every table the platform and
+// Resume Studio keep their data in. One client — one small connection pool — per server
+// process, made on first use: requests never open their own. (Reading the data from before
+// these tables, for the one-time copy: ./legacy-kv.ts.)
 //
 //   import { database } from "@offerloop/database";
 //   const rows = await database().salaryObservation.findMany();
@@ -13,17 +14,23 @@ import { Prisma, PrismaClient } from "./generated/client";
 export { Prisma, PrismaClient };
 // One line per model.
 export type {
+  AgentKey,
   Application,
   ApplicationEvent,
   ApplyQueueItem,
+  ApprovalLink,
   CareerProfile,
   DataMigration,
   DsaProgress,
   EmailDetection,
+  InviteCode,
+  JdAnalysisCache,
   LearningItem,
+  PendingSignup,
   ResumeAiRun,
   ResumeVersion,
   ResumeWorkspace,
+  SalaryMarketScan,
   SalaryObservation,
   Skill,
   User,
@@ -47,7 +54,7 @@ export class DatabaseNotConfigured extends Error {
   }
 }
 
-/** Connections this process may hold. The key/value storage has its own small pool besides. */
+/** Connections this process may hold. */
 const POOL_MAX = Math.max(1, Number(process.env.DATABASE_POOL_MAX) || 3);
 
 // Kept on globalThis: Next.js can load this module more than once in one process (route

@@ -5,18 +5,16 @@ import assert from "node:assert/strict";
 import { after, before, test } from "node:test";
 import { addUsers, addWorkflow, skipWithoutDb, useTestDatabase } from "./test-db.mjs";
 
-let runs, engine, store, queue;
+let runs, engine, queue;
 before(async () => {
   if (skipWithoutDb) return;
   await useTestDatabase();
   runs = await import("../src/lib/server/repos/runs.ts");
   engine = await import("../src/lib/server/automations/engine.ts");
-  store = await import("../src/lib/server/store.ts");
   queue = await import("../src/lib/server/repos/apply-queue.ts");
 });
 after(async () => {
   if (skipWithoutDb) return;
-  await (await import("@offerloop/storage")).closeStorage();
   await (await import("@offerloop/database")).closeDatabase();
 });
 const opts = { skip: skipWithoutDb };

@@ -4,14 +4,11 @@
 // Run: pnpm --filter @offerloop/resume-studio test
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, readdirSync, readFileSync } from "node:fs";
 import { createRequire } from "node:module";
-import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { after, beforeEach, test } from "node:test";
-import postgres from "postgres";
-import { closeStorage } from "@offerloop/storage";
+import { database } from "@offerloop/database";
 
 import { atsScore } from "../src/lib/tailor/ats";
 import { applyChanges } from "../src/lib/tailor/patch";
@@ -31,12 +28,13 @@ import { validateChanges, type ProposedEdit } from "../src/server/validation";
 // Resume Studio keeps its data in the platform database (shared/database). With
 // TEST_DATABASE_URL (a throwaway Postgres!) the tests that save data run against it: its
 // schema is brought up to date and its Resume Studio rows are wiped before every test.
-// Without it they're skipped. The JD-analysis cache is still in the key/value store: files
-// here, or that database's offerloop_kv when it's set.
+// Without it they're skipped.
 const testDb = process.env.TEST_DATABASE_URL?.trim();
-const sql = testDb ? postgres(testDb, { onnotice: () => {} }) : null;
 if (testDb) process.env.DATABASE_URL = testDb;
 else delete process.env.DATABASE_URL;
+/** Raw SQL against the test database (null without one). */
+const sql = testDb ? <T = Record<string, unknown>>(q: TemplateStringsArray, ...v: unknown[]) => database().$queryRaw<T[]>(q, ...v) : null;
+const exec = (q: TemplateStringsArray, ...v: unknown[]) => database().$executeRaw(q, ...v);
 /** For tests that save resumes, versions or logs. */
 const needsDb = { skip: sql ? false : "set TEST_DATABASE_URL to run the tests that save data" };
 /** The people these tests save data for (every workspace is a person). */
@@ -50,21 +48,16 @@ if (testDb) {
 
 // Every test starts with no saved data.
 beforeEach(async () => {
-  process.env.REDLINE_DATA_DIR = mkdtempSync(path.join(tmpdir(), "redline-test-"));
   if (sql) {
-    await sql`truncate platform.resume_workspaces, platform.resume_versions, platform.resume_ai_runs`;
+    await exec`truncate platform.resume_workspaces, platform.resume_versions, platform.resume_ai_runs, platform.jd_analysis_cache`;
     for (const id of PEOPLE) {
-      await sql`insert into platform.users (id, email, role, joined_at) values (${id}, ${id + "@example.com"}, 'member', now()) on conflict do nothing`;
+      await exec`insert into platform.users (id, email, role, joined_at) values (${id}, ${id + "@example.com"}, 'member', now()) on conflict do nothing`;
     }
-    await sql`create table if not exists offerloop_kv (key text primary key, value text not null, updated_at timestamptz not null default now())`;
-    await sql`delete from offerloop_kv where key like 'redline/%'`;
   }
 });
 
 after(async () => {
-  await closeStorage();
-  await sql?.end();
-  if (sql) await (await import("@offerloop/database")).database().$disconnect();
+  if (sql) await database().$disconnect();
 });
 
 const RAW = {
@@ -351,21 +344,14 @@ const collect = async <T>(events: AsyncGenerator<T>) => {
   return out;
 };
 
-/** Everything saved (Resume Studio's rows, the key/value store), as one string — to check what was saved. */
+/** Everything Resume Studio saved, as one string — to check what was saved. */
 async function savedData(): Promise<string> {
-  if (sql) {
-    const rows = await sql`
-      select row_to_json(t)::text as v from platform.resume_workspaces t
-      union all select row_to_json(t)::text from platform.resume_versions t
-      union all select row_to_json(t)::text from platform.resume_ai_runs t
-      union all select value from offerloop_kv`;
-    return rows.map((r) => r.v as string).join("\n");
-  }
-  const read = (dir: string): string =>
-    readdirSync(dir, { withFileTypes: true })
-      .map((e) => (e.isDirectory() ? read(path.join(dir, e.name)) : readFileSync(path.join(dir, e.name), "utf8")))
-      .join("\n");
-  return read(store.dataDir());
+  const rows = await sql!<{ v: string }>`
+    select row_to_json(t)::text as v from platform.resume_workspaces t
+    union all select row_to_json(t)::text from platform.resume_versions t
+    union all select row_to_json(t)::text from platform.resume_ai_runs t
+    union all select row_to_json(t)::text from platform.jd_analysis_cache t`;
+  return rows.map((r) => r.v).join("\n");
 }
 
 test("tailoring runs every step and logs them", needsDb, async () => {
@@ -425,6 +411,9 @@ test("the JD analysis is cached per job description", needsDb, async () => {
   }
   assert.deepEqual(calls, [JDAnalysis, TailorPlan, TailorPlan]); // the second run skipped the analysis
   assert.equal((events[1] as Extract<TailorEvent, { type: "jd_analysis" }>).cached, true);
+  // kept in the shared table, by the JD's hash (after the analysis version)
+  const [row] = await sql!<{ analysis: JdAnalysis }>`select analysis from platform.jd_analysis_cache where key like ${"%-" + store.jdHash("Same JD ".repeat(40))}`;
+  assert.equal(row?.analysis.role_title, PIPE_JD.role_title);
 });
 
 test("a failed recruiter review falls back to the draft", needsDb, async () => {

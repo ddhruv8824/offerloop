@@ -17,7 +17,6 @@
 // tick(), which only fires timers that are overdue. It reads nothing otherwise.
 import { dueSlot, nextOccurrence, isValidTimeZone, type Schedule } from "@/lib/schedule";
 import type { Workflow, WorkflowRun } from "@/lib/workflow-defs";
-import { takeReadStats } from "@offerloop/storage";
 import { listWorkflows } from "../repos/workflows";
 import { allUserIds } from "../users";
 import { isRunActive, recoverStuckRuns, startScheduledRun, STUCK_AFTER_MS, type ScheduledStart } from "./engine";
@@ -38,7 +37,6 @@ export const MAX_TIMER_MS = 6 * 60 * MIN;
 export const LOAD_RETRY_MS = 5 * MIN;
 /** The pinger fires timers this late (the process was paused or busy). */
 const OVERDUE_MS = MIN;
-const STATS_MS = 60 * MIN;
 
 export const timeZoneOf = (wf: Pick<Workflow, "timezone">) => (isValidTimeZone(wf.timezone) ? wf.timezone : DEFAULT_TIME_ZONE);
 
@@ -357,7 +355,7 @@ const realClock: Clock = {
 };
 
 // On globalThis so a dev hot-reload (or a second copy of this module) never starts a second one.
-const g = globalThis as unknown as { __offerloopScheduler?: { scheduler?: Scheduler; startedAt?: string; lastTickAt?: string; stats?: ReturnType<typeof setInterval> } };
+const g = globalThis as unknown as { __offerloopScheduler?: { scheduler?: Scheduler; startedAt?: string; lastTickAt?: string} };
 const state = (g.__offerloopScheduler ??= {});
 
 /** What planning one person's timers needs: their workflows, and their runs still marked running. */
@@ -379,14 +377,6 @@ export function startScheduler() {
   void server()
     .start()
     .catch((err) => console.error("[automations] scheduler failed to start:", message(err)));
-  // Once an hour: how much document data this server read, to see the database use.
-  let since = Date.now();
-  state.stats = setInterval(() => {
-    const { reads, bytes } = takeReadStats();
-    console.log(`[db] last ${Math.round((Date.now() - since) / MIN)} min: ${reads} document reads, ${Math.round(bytes / 1024)} KB`);
-    since = Date.now();
-  }, STATS_MS);
-  state.stats.unref?.();
   console.log("[automations] scheduler started (timers at each workflow's time; no polling)");
 }
 

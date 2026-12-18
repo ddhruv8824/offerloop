@@ -4,7 +4,7 @@ One free Oracle virtual server runs everything: the Offerloop app and Caddy, whi
 it over HTTPS with a free certificate. About an hour the first time.
 
 ```
-browser ──https──► Caddy (:443, certificate) ──► Offerloop app (:3100) ──► /data volume
+browser ──https──► Caddy (:443, certificate) ──► Offerloop app (:3100) ──► Postgres (DATABASE_URL, e.g. Supabase)
 ```
 
 You need: a card for Oracle's identity check (Always Free resources aren't charged), and
@@ -139,11 +139,15 @@ Google Cloud Console → Credentials → your OAuth client → add the redirect 
 
 The app restarts by itself after a crash or a server reboot.
 
-**Back up your data** (workflows, resumes) to a file, then copy it to your PC:
+**Your data** is in the database `DATABASE_URL` names (Supabase keeps daily backups on its free
+plan; `pg_dump "$DATABASE_URL" > offerloop.sql` makes one of your own).
+
+**Upgrading an install from before the database** (its data was files in the `offerloop-data`
+volume): set `DATABASE_URL` in `.env`, run `./update.sh`, then copy the files in once (safe to
+repeat; the files are only read):
 
 ```bash
-docker run --rm -v deploy_offerloop-data:/data -v "$PWD":/backup alpine tar czf /backup/offerloop-data.tgz -C / data
-# on your PC:  scp -i offerloop.key ubuntu@140.238.1.23:offerloop/deploy/offerloop-data.tgz .
+docker compose run --rm app npx tsx scripts/copy-kv-to-tables.ts --from-folder /data
 ```
 
 ## Good to know
@@ -151,6 +155,6 @@ docker run --rm -v deploy_offerloop-data:/data -v "$PWD":/backup alpine tar czf 
 - **Idle servers**: Oracle may reclaim Always Free servers that stay almost idle for a week.
   Converting the account to *Pay As You Go* avoids that; usage within the free limits stays
   free (set a budget alert to be sure).
-- **One copy only**: data is stored in files, so run one app container — don't scale it out.
+- **One app container** is enough: all data is in the database, nothing on the server's disk.
 - **Security**: the site password protects everything. Use a long one, and change it in
   `.env` if it leaks (that logs everyone out).

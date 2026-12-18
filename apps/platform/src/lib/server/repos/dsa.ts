@@ -57,7 +57,7 @@ export async function changeDsa(uid: string, op: DsaOp): Promise<void> {
 }
 
 /**
- * Copy DSA progress from the key/value store (from before this table: { status, saved }).
+ * Copy DSA progress from offerloop_kv (from before this table: { status, saved }).
  * Only into someone with no progress yet, so running it again changes nothing. Returns the rows added.
  */
 export async function importDsa(uid: string, old: unknown): Promise<number> {

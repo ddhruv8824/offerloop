@@ -57,3 +57,25 @@ export async function addWorkflow(uid, id, fields = {}) {
     },
   });
 }
+
+/**
+ * The old key/value table, as earlier versions kept it (public.offerloop_kv), holding exactly
+ * these entries ({ "platform/users/u1/automations": {...}, ... }; values are saved as JSON).
+ */
+export async function setLegacyKv(entries, { updatedAt } = {}) {
+  const { database } = await import("@offerloop/database");
+  const db = database();
+  await db.$executeRawUnsafe(
+    "CREATE TABLE IF NOT EXISTS public.offerloop_kv (key text PRIMARY KEY, value text NOT NULL, updated_at timestamptz NOT NULL DEFAULT now())",
+  );
+  await db.$executeRawUnsafe("DELETE FROM public.offerloop_kv");
+  for (const [key, value] of Object.entries(entries)) {
+    await db.$executeRaw`INSERT INTO public.offerloop_kv (key, value, updated_at) VALUES (${key}, ${typeof value === "string" ? value : JSON.stringify(value)}, ${updatedAt?.[key] ?? new Date()})`;
+  }
+}
+
+/** Remove the old key/value table (as `offerloop-kv.ts drop` does). */
+export async function dropLegacyKv() {
+  const { database } = await import("@offerloop/database");
+  await database().$executeRawUnsafe("DROP TABLE IF EXISTS public.offerloop_kv");
+}

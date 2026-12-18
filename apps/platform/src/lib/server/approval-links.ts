@@ -1,7 +1,8 @@
 // Server only. One-tap approval links for the Signal message: "Approve all", "Approve #1",
 // "Skip this run". Each link carries a random secret; only its hash is stored. A link opens a
 // confirm page (never acts on GET — messengers open links to build previews), works for one
-// run, for 24 hours, and stops working once that run is approved or skipped.
+// run, for 24 hours, and stops working once that run is approved or skipped. Pure rules; the
+// links are kept in the approval_links table (repos/approval-links.ts).
 
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import type { WorkflowRun } from "@/lib/workflow-defs";
@@ -26,7 +27,7 @@ export interface MadeLinks {
 }
 
 const hash = (token: string) => createHash("sha256").update(token, "utf8").digest("hex");
-/** The stored form of a link's secret (also its key in the link index). */
+/** The stored form of a link's secret (approval_links.token_hash). */
 export const linkHash = hash;
 const newToken = () => randomBytes(18).toString("base64url");
 
