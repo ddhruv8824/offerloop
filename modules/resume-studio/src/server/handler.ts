@@ -18,8 +18,9 @@
 //
 // The AI provider, model and (optional) user API key travel in the X-LLM-Provider /
 // X-LLM-Model / X-LLM-Key headers of each request. The key is used for that request
-// only; it is never stored or logged. Every stored resource belongs to a `workspace`
-// (the browser's private id).
+// only; it is never stored or logged. Every stored resource belongs to a `workspace`: the
+// person's user id in the platform database (see store.ts). A host pins each request to the
+// signed-in person's workspace (handleRedlineRequest's `workspace` option).
 
 import { z } from "zod";
 import type { MasterProfile, Resume, ResumeVersion } from "../lib/tailor/types";
@@ -234,7 +235,7 @@ async function threadHistory(threadId: string) {
   const match = THREAD_RE.exec(threadId);
   if (!match) throw new HttpError(400, "Invalid thread id.");
   const [, workspace, kind, runId] = match;
-  const steps = kind === "chat" ? (await store.loadChat(workspace)).log : await store.loadRunLog(workspace, runId);
+  const steps = kind === "chat" ? await store.loadChatLog(workspace) : await store.loadRunLog(workspace, runId);
   if (!steps?.length) throw new HttpError(404, "No log for this thread.");
   return json({ thread_id: threadId, steps });
 }

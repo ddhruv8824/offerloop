@@ -17,7 +17,7 @@ Everything you add is private to your account — no other user can see it:
 
 | What | Where it's kept |
 | --- | --- |
-| Profile, Tracker, DSA progress | Your account (and a copy in your browser, so it's fast and works offline). |
+| Profile, Tracker, DSA progress | Your account (and a copy in your browser, so pages open instantly). |
 | Workflows, runs, Hirist queue, Learn list and notes | Your account. |
 | Resume, master profile, tailored versions | Your account (Resume Studio). |
 | Signal alerts details | Your account; the CallMeBot key is encrypted. |

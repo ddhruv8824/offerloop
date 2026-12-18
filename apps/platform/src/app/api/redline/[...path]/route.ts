@@ -1,12 +1,12 @@
 import { handleRedlineRequest } from "@offerloop/resume-studio/server";
-import { authMode } from "@/lib/server/auth/config";
 import { memberRoute } from "@/lib/server/auth/session";
 
 /**
  * Resume Studio's API: /api/redline/api/v1/... runs the Redline engine in this
  * process (see modules/resume-studio/src/server). Tailoring progress streams back
- * as Server-Sent Events. With accounts, every request is pinned to the signed-in
- * person's own workspace, whatever the browser asks for.
+ * as Server-Sent Events. Every request is pinned to the signed-in person's own
+ * workspace (their user id: Resume Studio's rows belong to them), whatever the browser
+ * asks for. On a one-person install that's the local user.
  */
 
 export const dynamic = "force-dynamic";
@@ -15,7 +15,7 @@ export const runtime = "nodejs";
 export const maxDuration = 300;
 
 const handle = memberRoute<Request, { params: Promise<{ path: string[] }> }>(async (req, { params }, user) =>
-  handleRedlineRequest(req, (await params).path, authMode() === "accounts" ? { workspace: user.id } : {}),
+  handleRedlineRequest(req, (await params).path, { workspace: user.id }),
 );
 
 export { handle as GET, handle as POST, handle as PUT };

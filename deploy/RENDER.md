@@ -118,7 +118,7 @@ You don't need to create any tables: on every start the server applies its migra
 | Deploy new code | Push to `main` — Render deploys it automatically |
 | See logs | Render → offerloop → **Logs** |
 | Change a setting | Render → offerloop → **Environment** → edit → save |
-| See your data | Supabase → **Table Editor** → schema `platform` (users, workflows, applications…) and `offerloop_kv` for the rest |
+| See your data | Supabase → **Table Editor** → schema `platform` (users, workflows, applications, resume_versions, learning_items…) and `offerloop_kv` for the rest |
 | Own domain | Render → **Settings → Custom Domains**, then set `PUBLIC_URL` to `https://` + it (under a path: [see below](#under-a-path-on-your-own-domain-eg-examplecomofferloop)) |
 
 ## Under a path on your own domain (e.g. example.com/offerloop)

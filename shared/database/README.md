@@ -7,9 +7,9 @@ rest until it has all moved.
 | Phase | Tables |
 |---|---|
 | 1 (done) | `salary_observations`, `apply_queue`, `workflow_runs` |
-| 2 (now) | `users`, `career_profiles`, `skills`, `user_skills`, `user_settings`, `workflows`, `workflow_seen_jobs`, `applications`, `application_events`, `email_detections` |
-| 3 | resumes and versions, learning items, study notes, DSA progress |
-| 4 | invite codes, agent credentials, approval tokens, AI caches |
+| 2 (done) | `users`, `career_profiles`, `skills`, `user_skills`, `user_settings`, `workflows`, `workflow_seen_jobs`, `applications`, `application_events`, `email_detections` |
+| 3 (now) | `resume_workspaces`, `resume_versions`, `resume_ai_runs`, `learning_items`, `dsa_progress` |
+| 4 | invite codes, agent credentials, approval tokens, AI caches (and the salary scan times, `market`) |
 | last | remove `offerloop_kv` |
 
 ## Rules
@@ -28,11 +28,12 @@ rest until it has all moved.
 - **Every person's rows point to `users`** (`ON DELETE CASCADE`). `users.id` is the Supabase Auth id
   (Supabase keeps passwords and sign-in), or `local` on a one-person install.
 - **Changes that read, then write, take a per-user lock** (`pg_advisory_xact_lock`) inside the
-  transaction: the apply queue, the Tracker, workflows and the profile. Runs lock their row instead.
+  transaction: the apply queue, the Tracker, workflows, the profile, the Learn list, and copying a
+  Resume Studio workspace in. Runs lock their row instead.
 - **Keys stay encrypted:** `user_settings.signal_key_box` and `ai_key_box` hold what
   `secret-box.ts` sealed (AES-GCM with `SECRET_KEY`), never the key itself.
 
-## What's in the tables (phase 2)
+## What's in the tables (phases 2 and 3)
 
 ```
 users ─┬─ career_profiles (1:1) ── user_skills ── skills (one row per skill, seeded from the catalogue)
@@ -41,11 +42,22 @@ users ─┬─ career_profiles (1:1) ── user_skills ── skills (one row 
        │             └─ workflow_runs (workflow_id set to null when the workflow is deleted)
        ├─ apply_queue ── workflow_runs
        ├─ applications ── application_events     the Tracker: one row per card and per timeline line
-       └─ email_detections                        every Gmail message a scan looked at; suggestions
+       ├─ email_detections                        every Gmail message a scan looked at; suggestions
+       ├─ resume_workspaces (1:1)  the uploaded resume (parsed) and the master profile, JSONB
+       ├─ resume_versions          one tailored resume per job: list columns + the rest as JSONB
+       ├─ resume_ai_runs           step log of each tailoring run (newest 30) and chat turn (newest 100;
+       │                           a turn's message and reply are the chat's memory)
+       ├─ learning_items           the Learn list, with each tool's study notes (JSONB) in its row
+       └─ dsa_progress             one row per question marked or on "My list" (saved_at keeps its order)
 ```
 
-Still in `offerloop_kv` until their phase: invite codes, the job agent's key, approval links, the
-Learn list and study notes, DSA progress, Resume Studio.
+Resume Studio (`modules/resume-studio`) uses these tables through `@offerloop/database` too; its
+"workspace" is the person's user id (the platform pins every request to it).
+
+Still in `offerloop_kv` until phase 4: invite codes and pending sign-ups, the job agent's key and
+approval links (with their lookup indexes), the AI job-description analysis cache
+(`redline/jd_cache/…`) and the salary scan times (`market`). Everything already moved also keeps
+its old copy there, unread, until the last step removes `offerloop_kv` (with your approval).
 
 ## Local setup
 

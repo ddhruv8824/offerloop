@@ -95,6 +95,9 @@ importers:
       '@ai-sdk/openai':
         specifier: 4.0.94
         version: 4.0.94(zod@4.6.7)
+      '@offerloop/database':
+        specifier: workspace:*
+        version: link:../../shared/database
       '@offerloop/storage':
         specifier: workspace:*
         version: link:../../shared/storage

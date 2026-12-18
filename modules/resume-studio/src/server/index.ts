@@ -9,8 +9,8 @@ export { extractText } from "./extract";
 export { writeStudyNotes, type StudyNotesOutput } from "./study-notes";
 /** Resolve the AI provider/model/key from a request's X-LLM-* headers (or a server key). */
 export { resolveConfig, LlmConfigError, type LlmConfig } from "./models";
-/** Copy one workspace into another (moving a browser's workspace into its owner's account). */
-export { copyWorkspace } from "./store";
+/** Copy a workspace from the key/value store (from before the tables) into a person's rows. */
+export { copyOldWorkspace, type WorkspaceCopy } from "./store";
 /** Tailor the saved resume to a job without the browser (automations), and read the result. */
 export { tailorForJob, readTailoredVersion, NoResumeError, type JobToTailor, type AutoTailorResult } from "./auto-tailor";
 /** Whether an AI key works (lists the models it can use). */

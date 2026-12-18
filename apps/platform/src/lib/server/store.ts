@@ -2,8 +2,7 @@
 // per person plus a few shared ones — files (<data folder>/…) locally, or rows in Postgres
 // when DATABASE_URL is set (see @offerloop/storage). Keys, in the "platform" namespace:
 //
-//   users/<uid>/automations      the Learn list, approval links and the job agent (StoreData)
-//   users/<uid>/learn-notes/<k>  their AI study notes, one per tool (large, so kept apart)
+//   users/<uid>/automations      approval links and the job agent (StoreData)
 //   market                       when each role's salary sample last ran — shared by everyone
 //                                (the pay itself is in the salary_observations table)
 //   index/agent-keys/<hash>      which person a job-agent key belongs to
@@ -12,17 +11,14 @@
 // `uid` is the person's account id ("local" on a one-person install).
 import path from "node:path";
 import { openStorage } from "@offerloop/storage";
-import type { LearnItem } from "@/lib/learn";
 import type { ApprovalLink } from "./approval-links";
 
 /**
  * One person's document. What used to be here and now has a table (workflows, seen jobs, the
- * profile, Signal and AI settings, runs, the apply queue) stays in the document as it was,
- * untouched and unread, until it's removed on purpose: see OldUserData.
+ * profile, Signal and AI settings, runs, the apply queue, the Learn list) stays in the document
+ * as it was, untouched and unread, until it's removed on purpose: see OldUserData.
  */
 export interface StoreData {
-  /** Tools the approved jobs ask for that aren't on the profile yet (see lib/learn.ts). */
-  learning: LearnItem[];
   /** One-tap approve/skip links sent in Signal messages (hashes only). */
   approvalLinks: ApprovalLink[];
   /** The job agent's key, stored only as a hash. */
@@ -45,6 +41,8 @@ export interface OldUserData {
   signalLast?: import("./notify/signal").SignalResult;
   runs?: import("@/lib/workflow-defs").WorkflowRun[];
   applyQueue?: import("@/lib/apply-queue").ApplyItem[];
+  /** The Learn list (now learning_items; its study notes were under users/<uid>/learn-notes/<key>). */
+  learning?: import("@/lib/learn").LearnItem[];
 }
 
 /** Shared by everyone: when each role's wide salary sample last ran. (The pay data itself is in the salary_observations table.) */
@@ -79,7 +77,7 @@ function serialized<T>(key: string, work: () => Promise<T>): Promise<T> {
 
 /* ── One person's automations ─────────────────────────── */
 
-const empty = (): StoreData => ({ learning: [], approvalLinks: [] });
+const empty = (): StoreData => ({ approvalLinks: [] });
 
 // On a one-person install, the data from before accounts moves to the local user on first use.
 let localAdopted: Promise<void> | null = null;
@@ -156,20 +154,6 @@ export function updateMarket<T>(change: (data: MarketData) => T): Promise<T> {
     await platformStorage().set("market", data);
     return result;
   });
-}
-
-/* ── Study notes: one key per tool, outside the main document (they're large). ── */
-
-export async function readStudyNotes<T>(uid: string, key: string): Promise<T | null> {
-  return (await platformStorage().get<T>(userKey(uid, `learn-notes/${key}`))) ?? null;
-}
-
-export async function saveStudyNotes(uid: string, key: string, notes: unknown): Promise<void> {
-  await platformStorage().set(userKey(uid, `learn-notes/${key}`), notes);
-}
-
-export async function deleteStudyNotes(uid: string, key: string): Promise<void> {
-  await platformStorage().delete(userKey(uid, `learn-notes/${key}`));
 }
 
 /* ── Indexes: from a secret (agent key, approval link) to the person it belongs to ── */

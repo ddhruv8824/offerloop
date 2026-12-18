@@ -211,6 +211,11 @@ model User {
   applyQueue      ApplyQueueItem[]
   applications    Application[]
   emailDetections EmailDetection[]
+  resumeWorkspace ResumeWorkspace?
+  resumeVersions  ResumeVersion[]
+  resumeAiRuns    ResumeAiRun[]
+  learningItems   LearningItem[]
+  dsaProgress     DsaProgress[]
 
   @@index([email])
   @@map("users")
@@ -458,5 +463,132 @@ model EmailDetection {
   @@id([userId, messageId])
   @@index([userId, state])
   @@map("email_detections")
+  @@schema("platform")
+}
+
+/* ── Phase 3: Resume Studio, Learn and DSA ─────────────── */
+
+/// Resume Studio's starting point (one per person): the uploaded resume, already read into
+/// sections (the file itself is never kept), and the master profile tailoring may draw on.
+/// Both are JSON: their shape belongs to Resume Studio (modules/resume-studio, lib/tailor/types.ts).
+model ResumeWorkspace {
+  userId        String   @id @map("user_id")
+  user          User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  /// The resume as uploaded (Resume Studio's "current_resume").
+  resume        Json?
+  masterProfile Json?    @map("master_profile")
+  createdAt     DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt     DateTime @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  @@map("resume_workspaces")
+  @@schema("platform")
+}
+
+/// One tailored resume per job description. The small fields the version list shows are
+/// columns; the rest (the job description, its analysis, the base resume, the edits and
+/// their accept/reject state, gaps, the review) is one JSON value, always read together.
+model ResumeVersion {
+  userId    String   @map("user_id")
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  /// Resume Studio's id: the first 16 characters of the job description's hash.
+  id        String
+  label     String
+  company   String?
+  roleTitle String?  @map("role_title")
+  jdHash    String?  @map("jd_hash")
+  /// "automation" when a workflow made it; empty when made by hand.
+  origin    String?
+  jobUrl    String?  @map("job_url")
+  /// The tailoring run that made it (resume_ai_runs.id; old runs are trimmed, so not a foreign key).
+  runId     String?  @map("run_id")
+  content   Json
+  createdAt DateTime @map("created_at") @db.Timestamptz(3)
+  updatedAt DateTime @map("updated_at") @db.Timestamptz(3)
+
+  @@id([userId, id])
+  @@index([userId, updatedAt(sort: Desc)])
+  @@map("resume_versions")
+  @@schema("platform")
+}
+
+enum ResumeAiRunKind {
+  tailor
+  chat
+
+  @@map("resume_ai_run_kind")
+  @@schema("platform")
+}
+
+/// One AI run in Resume Studio, with its step-by-step log: a tailoring run, or one chat turn
+/// (what the person asked and the reply: the chat's memory). The newest 30 tailoring runs and
+/// 100 chat turns per person are kept.
+model ResumeAiRun {
+  userId    String          @map("user_id")
+  user      User            @relation(fields: [userId], references: [id], onDelete: Cascade)
+  /// Time-ordered: the time in hex first.
+  id        String
+  kind      ResumeAiRunKind
+  message   String?
+  reply     String?
+  steps     Json
+  createdAt DateTime        @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  @@id([userId, id])
+  @@index([userId, kind, id(sort: Desc)])
+  @@map("resume_ai_runs")
+  @@schema("platform")
+}
+
+enum LearnStatus {
+  new
+  learning
+  known
+
+  @@map("learn_status")
+  @@schema("platform")
+}
+
+/// A tool the jobs someone approved ask for (or they added), with its AI study notes once
+/// written. At most 200 per person.
+model LearningItem {
+  userId      String      @map("user_id")
+  user        User        @relation(fields: [userId], references: [id], onDelete: Cascade)
+  /// The skill's slug (lib/learn.ts learnKey).
+  key         String
+  skill       String
+  status      LearnStatus
+  /// Up to 20 jobs that asked for it, newest first: { title, company, url, at }.
+  jobs        Json        @default("[]")
+  studyNotes  Json?       @map("study_notes")
+  notesAt     DateTime?   @map("notes_at") @db.Timestamptz(3)
+  firstSeenAt DateTime    @map("first_seen_at") @db.Timestamptz(3)
+  updatedAt   DateTime    @map("updated_at") @db.Timestamptz(3)
+
+  @@id([userId, key])
+  @@map("learning_items")
+  @@schema("platform")
+}
+
+enum DsaStatus {
+  solved
+  revisit
+
+  @@map("dsa_status")
+  @@schema("platform")
+}
+
+/// Someone's progress on one DSA question (a LeetCode slug). A row exists only while the
+/// question is marked or on their list.
+model DsaProgress {
+  userId    String     @map("user_id")
+  user      User       @relation(fields: [userId], references: [id], onDelete: Cascade)
+  slug      String
+  status    DsaStatus?
+  /// When it went on their list ("My list" shows them in this order); empty when it isn't.
+  savedAt   DateTime?  @map("saved_at") @db.Timestamptz(3)
+  updatedAt DateTime   @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  @@id([userId, slug])
+  @@map("dsa_progress")
   @@schema("platform")
 }

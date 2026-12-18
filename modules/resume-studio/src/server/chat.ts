@@ -44,8 +44,8 @@ export async function* runChat(
     log.push({ step: log.length, node, created_at: new Date().toISOString(), state });
 
   try {
-    const memory = await store.loadChat(workspace);
-    const conversation: ModelMessage[] = [...memory.messages, { role: "user" as const, content: message }]
+    const memory = await store.loadChatMessages(workspace, MAX_HISTORY);
+    const conversation: ModelMessage[] = [...memory, { role: "user" as const, content: message }]
       .slice(-MAX_HISTORY)
       .map((m) => ({ role: m.role, content: m.content }));
     record("input", { message, resume, original, master, jd_analysis: jdAnalysis });
@@ -86,14 +86,7 @@ export async function* runChat(
       record("review_edits", { changes: result.changes, rejected: result.rejected });
     }
 
-    await store.appendChatTurn(
-      workspace,
-      [
-        { role: "user", content: message },
-        { role: "assistant", content: decision.reply },
-      ],
-      log,
-    );
+    await store.appendChatTurn(workspace, { message, reply: decision.reply }, log);
     yield { type: "result", ...result };
   } catch (err) {
     if (signal?.aborted) return;

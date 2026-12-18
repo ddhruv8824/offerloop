@@ -1,11 +1,13 @@
 // The one-time copy at startup: runs once, never twice at the same time, retried after a
 // failure; copies members, workflows (with seen jobs), runs, the apply queue, settings, the
-// profile (with skills) and the Tracker exactly — and leaves offerloop_kv as it was.
+// profile (with skills), the Tracker, Resume Studio (resume, master profile, versions, run logs,
+// chat), the Learn list (with study notes) and DSA progress exactly — and leaves offerloop_kv
+// as it was.
 import assert from "node:assert/strict";
 import { after, before, test } from "node:test";
 import { skipWithoutDb, useTestDatabase } from "./test-db.mjs";
 
-let dm, store, db, accounts, tracker, profiles, settings, workflows, runs;
+let dm, store, db, accounts, redline, tracker, profiles, settings, workflows, runs, resumes, learning, dsa;
 before(async () => {
   if (skipWithoutDb) return;
   process.env.SECRET_KEY ??= "test-secret-for-data-migrations-0123456789";
@@ -20,6 +22,10 @@ before(async () => {
   db = (await import("@offerloop/database")).database();
   const { openStorage } = await import("@offerloop/storage");
   accounts = openStorage({ fileRoot: ".data", namespace: "accounts" });
+  redline = openStorage({ fileRoot: ".data", namespace: "redline" });
+  resumes = await import("@offerloop/resume-studio/server");
+  learning = await import("../src/lib/server/repos/learning.ts");
+  dsa = await import("../src/lib/server/repos/dsa.ts");
 });
 after(async () => {
   if (skipWithoutDb) return;
@@ -64,7 +70,10 @@ async function seed(uid, { member = true } = {}) {
   if (member) await accounts.set(`members/${uid}`, { uid, email: `${uid}@example.com`, role: "member", joinedAt: "2026-10-01T00:00:00.000Z", invite: "OL-1" });
   const wfId = `wf-${uid}`;
   await store.platformStorage().set(`users/${uid}/automations`, {
-    learning: [],
+    learning: [
+      { key: "crewai", skill: "CrewAI", status: "learning", jobs: [{ title: "AI Eng", company: "Acme", url: "https://acme.example/ai", at: "2026-11-05T00:00:00.000Z" }], firstSeenAt: "2026-11-05T00:00:00.000Z", updatedAt: "2026-11-06T00:00:00.000Z", notesAt: "2026-11-06T00:00:00.000Z" },
+      { key: "kafka", skill: "Kafka", status: "new", jobs: [], firstSeenAt: "2026-11-05T00:00:00.000Z", updatedAt: "2026-11-05T00:00:00.000Z" },
+    ],
     approvalLinks: [],
     workflows: [workflow(wfId)],
     seenJobs: { [wfId]: ["Hirist:1", "Hirist:2"] },
@@ -89,7 +98,38 @@ async function seed(uid, { member = true } = {}) {
       seeded: true,
     },
   });
+  // Learn notes, DSA progress and Resume Studio, each where it was kept.
+  await store.platformStorage().set(`users/${uid}/learn-notes/crewai`, NOTES);
+  await store.platformStorage().set(`users/${uid}/docs/dsa`, { updatedAt: now, value: { status: { "two-sum": "solved", "lru-cache": "revisit" }, saved: ["lru-cache", "two-sum", "3sum"] } });
+  await seedWorkspace(uid, uid);
   return uid;
+}
+
+const NOTES = { skill: "CrewAI", category: "Agents", summary: "Multi-agent framework", writtenAt: "2026-11-06T00:00:00.000Z" };
+const RESUME = { contact: { name: "Asha" }, summary: { id: "summary", text: "Backend dev" }, experience: [], projects: [], skills: ["Go"], education: [], certifications: [] };
+const RUN_ID = "0000019a00000001";
+const step = (n, node, at) => ({ step: n, node, created_at: at, state: { n } });
+
+/** A Resume Studio workspace as it was kept in offerloop_kv. */
+async function seedWorkspace(ws, owner) {
+  await redline.set(`workspaces/${ws}/current_resume`, RESUME);
+  await redline.set(`workspaces/${ws}/master_profile`, { notes: "Led the billing team", confirmed_skills: ["Go"] });
+  await redline.set(`workspaces/${ws}/versions/v1abc`, {
+    id: "v1abc", label: "Acme — Backend", company: "Acme", role_title: "Backend", created_at: "2026-11-01T00:00:00.000Z", updated_at: "2026-11-02T00:00:00.000Z",
+    jd_text: "We need Go", jd_hash: "abc", jd_analysis: { company: "Acme" }, base_resume: RESUME, changes: [{ id: "c1", op: "rewrite_summary" }], statuses: { c1: "accepted" },
+    rejected: [], gaps: [], gap_answers: {}, thread_id: `${owner}:tailor:${RUN_ID}`,
+  });
+  await redline.set(`workspaces/${ws}/versions/v2old`, { id: "v2old", label: "Old", created_at: "2026-10-01T00:00:00.000Z", updated_at: "2026-10-01T00:00:00.000Z", origin: "automation", job_url: "https://x.example/j" });
+  await redline.set(`workspaces/${ws}/runs/${RUN_ID}`, { steps: [step(0, "input", "2026-11-01T00:00:00.000Z"), step(1, "score", "2026-11-01T00:00:01.000Z")], created_at: "2026-11-01T00:00:00.000Z" });
+  await redline.set(`workspaces/${ws}/chat`, {
+    messages: [
+      { role: "user", content: "first?" }, { role: "assistant", content: "one" },
+      { role: "user", content: "second?" }, { role: "assistant", content: "two" },
+      { role: "user", content: "third?" }, { role: "assistant", content: "three" },
+    ],
+    // The oldest turn's steps were trimmed away.
+    log: [step(0, "input", "2026-11-03T00:00:00.000Z"), step(1, "decide", "2026-11-03T00:00:01.000Z"), step(0, "input", "2026-11-04T00:00:00.000Z"), step(1, "decide", "2026-11-04T00:00:01.000Z")],
+  });
 }
 
 test("copies everything once at startup, exactly, records it, and does nothing on later starts", opts, async () => {
@@ -147,6 +187,33 @@ test("copies everything once at startup, exactly, records it, and does nothing o
   assert.equal(state.suggestions[0].cardId, "c2");
   assert.equal(state.lastScanAt, "2026-11-04T00:00:00.000Z");
 
+  // Resume Studio: resume, profile, versions (newest first, thread linked to its run), logs, chat.
+  const ws = await resumes.loadWorkspace(uid);
+  assert.deepEqual(ws.current_resume, RESUME);
+  assert.equal(ws.master_profile.notes, "Led the billing team");
+  assert.deepEqual(ws.versions.map((v) => v.id), ["v1abc", "v2old"]);
+  const { version } = await resumes.readTailoredVersion(uid, "v1abc");
+  assert.equal(version.thread_id, `${uid}:tailor:${RUN_ID}`);
+  assert.deepEqual(version.statuses, { c1: "accepted" });
+  assert.equal(version.jd_text, "We need Go");
+  assert.equal(version.created_at, "2026-11-01T00:00:00.000Z");
+  const old = await db.resumeVersion.findFirst({ where: { userId: uid, id: "v2old" } });
+  assert.deepEqual([old.origin, old.jobUrl, old.runId], ["automation", "https://x.example/j", null]);
+  const runRow = await db.resumeAiRun.findFirst({ where: { userId: uid, kind: "tailor" } });
+  assert.equal(runRow.id, RUN_ID);
+  assert.equal(runRow.steps.length, 2);
+  const turns = await db.resumeAiRun.findMany({ where: { userId: uid, kind: "chat" }, orderBy: { id: "asc" } });
+  assert.deepEqual(turns.map((t) => [t.message, t.reply, t.steps.length]), [["first?", "one", 0], ["second?", "two", 2], ["third?", "three", 2]]);
+  assert.equal(turns[2].createdAt.toISOString(), "2026-11-04T00:00:00.000Z", "a turn's time is its first step's");
+
+  // Learn, with the notes in the tool's row; DSA in "My list" order.
+  const items = await learning.listLearning(uid);
+  assert.deepEqual(items.map((i) => i.key).sort(), ["crewai", "kafka"]);
+  assert.equal(items.find((i) => i.key === "crewai").jobs[0].company, "Acme");
+  assert.deepEqual(await learning.getStudyNotes(uid, "crewai"), NOTES);
+  assert.equal(await learning.getStudyNotes(uid, "kafka"), null);
+  assert.deepEqual(await dsa.getDsa(uid), { status: { "two-sum": "solved", "lru-cache": "revisit" }, saved: ["lru-cache", "two-sum", "3sum"] });
+
   // Again: nothing to do. The old data is still in offerloop_kv.
   const again = [];
   await dm.runDataMigrations((l) => again.push(l));
@@ -155,6 +222,12 @@ test("copies everything once at startup, exactly, records it, and does nothing o
   assert.equal(doc.workflows.length, 1);
   assert.ok(await store.platformStorage().get(`users/${uid}/docs/tracker`));
   assert.ok(await accounts.get(`members/${uid}`));
+  assert.equal(doc.learning.length, 2);
+  assert.deepEqual(await store.platformStorage().get(`users/${uid}/learn-notes/crewai`), NOTES);
+  assert.ok(await store.platformStorage().get(`users/${uid}/docs/dsa`));
+  assert.deepEqual(await redline.get(`workspaces/${uid}/current_resume`), RESUME);
+  assert.equal((await redline.keys(`workspaces/${uid}/versions/`)).length, 2);
+  assert.ok(await redline.get(`workspaces/${uid}/chat`));
 });
 
 test("copying again never overwrites newer data", opts, async () => {
@@ -171,6 +244,51 @@ test("copying again never overwrites newer data", opts, async () => {
   assert.equal((await profiles.getProfile(uid)).name, "Asha K");
   assert.deepEqual((await profiles.getProfile(uid)).skills, ["Rust"]);
   assert.deepEqual((await tracker.getTracker(uid)).state.cards.map((c) => c.id), ["c2"]);
+});
+
+test("copying Resume Studio, Learn and DSA again never overwrites newer data", opts, async () => {
+  await useTestDatabase();
+  const uid = await seed(person());
+  await dm.copyMembers();
+  const first = await dm.copyStudyIn(uid);
+  assert.deepEqual([first.resume.resume, first.resume.versions, first.resume.runs, first.resume.chatTurns, first.learning.items, first.learning.notes, first.dsa], [true, 2, 1, 3, 2, 1, 3]);
+  // The person changes things after the copy…
+  await resumes.loadWorkspace(uid);
+  await db.resumeWorkspace.update({ where: { userId: uid }, data: { resume: { ...RESUME, skills: ["Rust"] } } });
+  await db.resumeVersion.delete({ where: { userId_id: { userId: uid, id: "v2old" } } });
+  await learning.setLearnStatus(uid, "kafka", "known");
+  await learning.removeLearnItem(uid, "crewai");
+  await dsa.changeDsa(uid, { op: "status", slug: "two-sum", status: null });
+  // …and the copy runs again.
+  const again = await dm.copyStudyIn(uid);
+  assert.equal((await resumes.loadWorkspace(uid)).current_resume.skills[0], "Rust", "a newer resume is kept");
+  assert.equal(again.resume.chatTurns, 0, "the chat isn't copied twice");
+  assert.equal(await db.resumeAiRun.count({ where: { userId: uid, kind: "chat" } }), 3);
+  assert.equal((await learning.listLearning(uid)).find((i) => i.key === "kafka").status, "known");
+  assert.equal(again.dsa, 0, "DSA progress isn't copied over newer progress");
+  assert.deepEqual((await dsa.getDsa(uid)).status, { "lru-cache": "revisit" });
+  // (A tool removed after the copy comes back with its notes: the copy only adds what's missing.)
+  assert.equal(again.learning.items, 1);
+});
+
+test("a browser's workspace from before accounts: brought in once, only into an empty account", opts, async () => {
+  await useTestDatabase();
+  const uid = await seed(person());
+  await dm.copyMembers();
+  const browser = `browser${process.pid}x${n++}`;
+  await seedWorkspace(browser, browser);
+  // The account already has a resume: nothing is brought in.
+  await dm.copyStudyIn(uid);
+  assert.equal(await resumes.copyOldWorkspace(browser, uid, { onlyIntoEmpty: true }), null);
+  // An empty account gets it, with the run logs linked to it.
+  const empty = person();
+  await (await import("./test-db.mjs")).addUsers(empty);
+  const copy = await resumes.copyOldWorkspace(browser, empty, { onlyIntoEmpty: true });
+  assert.equal(copy.resume, true);
+  const { version } = await resumes.readTailoredVersion(empty, "v1abc");
+  assert.equal(version.thread_id, `${empty}:tailor:${RUN_ID}`, "its history opens from the new account");
+  assert.equal(await resumes.copyOldWorkspace(browser, empty, { onlyIntoEmpty: true }), null, "once");
+  assert.deepEqual(await redline.get(`workspaces/${browser}/current_resume`), RESUME, "left in offerloop_kv");
 });
 
 test("someone who isn't a member is left out and named; the keys are checked", opts, async () => {
