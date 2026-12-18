@@ -68,7 +68,11 @@ export function database(): PrismaClient {
   const url = process.env.DATABASE_URL?.trim();
   if (!url) throw new DatabaseNotConfigured();
   if (g.__offerloopPrisma?.url === url) return g.__offerloopPrisma.client;
-  const adapter = new PrismaPg({ connectionString: url, max: POOL_MAX, idleTimeoutMillis: 30_000 }, { schema: "platform" });
+  const adapter = new PrismaPg(
+    // A request waits at most 10 s for a free connection, then fails (instead of hanging).
+    { connectionString: url, max: POOL_MAX, idleTimeoutMillis: 30_000, connectionTimeoutMillis: 10_000 },
+    { schema: "platform" },
+  );
   const client = new PrismaClient({ adapter });
   g.__offerloopPrisma = { url, client };
   return client;

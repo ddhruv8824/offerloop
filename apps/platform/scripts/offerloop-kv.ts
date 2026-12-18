@@ -100,7 +100,11 @@ async function verify(): Promise<boolean> {
   line(!lostPending.length, `pending sign-ups: ${pending.length} in offerloop_kv; ${pending.length - lostPending.length} in pending_signups or already joined` + (lostPending.length ? ` — ${lostPending.length} missing` : ""));
 
   // Each member's data.
-  const totals = { workflows: [0, 0], runs: [0, 0], queue: [0, 0], learning: [0, 0], agents: [0, 0] };
+  const totals = {
+    workflows: [0, 0], runs: [0, 0], queue: [0, 0], learning: [0, 0], agents: [0, 0],
+    settings: [0, 0], profiles: [0, 0], cards: [0, 0], dsa: [0, 0], versions: [0, 0],
+  };
+  let settingsChanged = 0;
   for (const uid of users.keys()) {
     let doc: OldUserData | null = null;
     try {
@@ -108,7 +112,6 @@ async function verify(): Promise<boolean> {
     } catch {
       line(false, `${uid}: their automations document is damaged (it was not copied)`);
     }
-    if (!doc) continue;
     const ids = <T extends { id?: unknown }>(list: unknown) => (Array.isArray(list) ? (list as T[]).map((x) => String(x?.id ?? "")).filter(Boolean) : []);
     const count = async (kind: keyof typeof totals, want: string[], have: () => Promise<string[]>) => {
       if (!want.length) return;
@@ -116,15 +119,49 @@ async function verify(): Promise<boolean> {
       totals[kind][0] += want.length;
       totals[kind][1] += want.filter((id) => got.has(id)).length;
     };
-    await count("workflows", ids(doc.workflows), async () => (await db.workflow.findMany({ where: { userId: uid }, select: { id: true } })).map((r) => r.id));
-    await count("runs", ids(doc.runs), async () => (await db.workflowRun.findMany({ where: { userId: uid }, select: { id: true } })).map((r) => r.id));
-    await count("queue", ids(doc.applyQueue), async () => (await db.applyQueueItem.findMany({ where: { userId: uid }, select: { id: true } })).map((r) => r.id));
-    const keys = Array.isArray(doc.learning) ? doc.learning.map((l) => String(l?.key ?? "")).filter(Boolean) : [];
+    await count("workflows", ids(doc?.workflows), async () => (await db.workflow.findMany({ where: { userId: uid }, select: { id: true } })).map((r) => r.id));
+    await count("runs", ids(doc?.runs), async () => (await db.workflowRun.findMany({ where: { userId: uid }, select: { id: true } })).map((r) => r.id));
+    await count("queue", ids(doc?.applyQueue), async () => (await db.applyQueueItem.findMany({ where: { userId: uid }, select: { id: true } })).map((r) => r.id));
+    const keys = Array.isArray(doc?.learning) ? doc.learning.map((l) => String(l?.key ?? "")).filter(Boolean) : [];
     await count("learning", keys, async () => (await db.learningItem.findMany({ where: { userId: uid }, select: { key: true } })).map((r) => r.key));
-    if (doc.agent?.keyHash) {
+    if (doc?.agent?.keyHash) {
       totals.agents[0]++;
       if (await db.agentKey.findUnique({ where: { userId: uid } })) totals.agents[1]++;
     }
+
+    // Settings: the saved (encrypted) keys are copied as they were, so they compare equal —
+    // unless the person saved new ones since.
+    const saved = await db.userSettings.findUnique({ where: { userId: uid } });
+    for (const [old, now] of [[doc?.signal?.keyBox, saved?.signalKeyBox], [doc?.ai?.keyBox, saved?.aiKeyBox]] as const) {
+      if (!old) continue;
+      totals.settings[0]++;
+      if (now) totals.settings[1]++;
+      if (now && now !== old) settingsChanged++;
+    }
+
+    // What the browser synced: the profile, the Tracker's cards, DSA progress.
+    const synced = async (name: string) => {
+      try {
+        return (await platform.get<{ value?: Record<string, unknown> }>(`users/${uid}/docs/${name}`))?.value ?? null;
+      } catch {
+        line(false, `${uid}: their ${name} document is damaged (it was not copied)`);
+        return null;
+      }
+    };
+    const profile = await synced("profile");
+    if (profile || doc?.profile) {
+      totals.profiles[0]++;
+      if (await db.careerProfile.findUnique({ where: { userId: uid }, select: { userId: true } })) totals.profiles[1]++;
+    }
+    const tracker = await synced("tracker");
+    await count("cards", ids(tracker?.cards), async () => (await db.application.findMany({ where: { userId: uid }, select: { id: true } })).map((r) => r.id));
+    const dsa = (await synced("dsa")) as { status?: Record<string, unknown>; saved?: unknown[] } | null;
+    const slugs = [...new Set([...Object.keys(dsa?.status ?? {}), ...(Array.isArray(dsa?.saved) ? dsa.saved.map(String) : [])])];
+    await count("dsa", slugs, async () => (await db.dsaProgress.findMany({ where: { userId: uid }, select: { slug: true } })).map((r) => r.slug));
+
+    // Resume Studio's tailored versions.
+    const versions = (await redline.keys(`workspaces/${uid}/versions/`)).map((k) => k.split("/").pop()!);
+    await count("versions", versions, async () => (await db.resumeVersion.findMany({ where: { userId: uid }, select: { id: true } })).map((r) => r.id));
   }
   const people = (label: string, [want, have]: number[], why: string) =>
     line(want === have, `${label}: ${want} in offerloop_kv, ${have} in the tables` + (want !== have ? ` — ${want - have} not there (${why})` : ""));
@@ -133,6 +170,12 @@ async function verify(): Promise<boolean> {
   people("apply queue", totals.queue, "cleared since");
   people("learn tools", totals.learning, "removed since");
   people("job agent keys", totals.agents, "disconnected since");
+  people("saved Signal / AI keys", totals.settings, "removed since");
+  if (settingsChanged) note(`${settingsChanged} of them were replaced by keys saved since (newer data is kept)`);
+  people("profiles", totals.profiles, "not filled in enough to copy");
+  people("tracker cards", totals.cards, "deleted since");
+  people("dsa questions", totals.dsa, "unmarked since");
+  people("tailored resumes", totals.versions, "deleted since");
 
   // Shared data.
   const scans = Object.keys((await platform.get<OldMarket>("market").catch(() => null))?.marketScans ?? {});

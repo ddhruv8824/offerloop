@@ -89,7 +89,8 @@ async function change<T>(uid: string, where: Where, rule: (items: ApplyItem[]) =
     // New items come first in the list (the rules add newest first): insert oldest first, so
     // insertion order (seq) stays "oldest first".
     const added = items.filter((i) => !before.has(i.id)).reverse();
-    for (const item of added) await t.applyQueueItem.create({ data: { id: item.id, ...toColumns(uid, item) } });
+    // One INSERT for all of them (its rows get seq in this order).
+    if (added.length) await t.applyQueueItem.createMany({ data: added.map((item) => ({ id: item.id, ...toColumns(uid, item) })) });
     for (const item of items) {
       const was = before.get(item.id);
       if (was !== undefined && was !== JSON.stringify(item)) await t.applyQueueItem.update({ where: { id: item.id }, data: toColumns(uid, item) });
