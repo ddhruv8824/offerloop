@@ -1,10 +1,9 @@
 import { NextResponse, type NextRequest } from "next/server";
 import { linkJobIds } from "@/lib/server/approval-links";
-import { lookupApprovalLink } from "@/lib/server/approval-lookup";
+import { deleteRunLinks, lookupApprovalLink } from "@/lib/server/repos/approval-links";
 import { approveRun, cancelRun } from "@/lib/server/automations/engine";
 import { publicUrl } from "@/lib/server/public-url";
 import { getRun } from "@/lib/server/repos/runs";
-import { updateStore } from "@/lib/server/store";
 
 export const dynamic = "force-dynamic";
 
@@ -28,8 +27,6 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ tok
   } catch {
     return back("gone");
   }
-  await updateStore(uid, (d) => {
-    d.approvalLinks = d.approvalLinks.filter((l) => l.runId !== run.id);
-  });
+  await deleteRunLinks(uid, run.id);
   return back(link.action === "skip" ? "skipped" : "approved");
 }

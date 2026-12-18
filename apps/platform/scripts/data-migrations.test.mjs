@@ -1,35 +1,46 @@
 // The one-time copy at startup: runs once, never twice at the same time, retried after a
 // failure; copies members, workflows (with seen jobs), runs, the apply queue, settings, the
 // profile (with skills), the Tracker, Resume Studio (resume, master profile, versions, run logs,
-// chat), the Learn list (with study notes) and DSA progress exactly — and leaves offerloop_kv
-// as it was.
+// chat), the Learn list (with study notes), DSA progress, invite codes, pending sign-ups, job
+// agent keys, approval links, salary samples and JD analyses exactly — and leaves offerloop_kv
+// as it was. Works the same once offerloop_kv is gone (nothing to copy).
 import assert from "node:assert/strict";
 import { after, before, test } from "node:test";
 import { skipWithoutDb, useTestDatabase } from "./test-db.mjs";
 
-let dm, store, db, accounts, redline, tracker, profiles, settings, workflows, runs, resumes, learning, dsa;
+let dm, platform, db, accounts, redline, tracker, profiles, settings, workflows, runs, resumes, learning, dsa;
 before(async () => {
   if (skipWithoutDb) return;
   process.env.SECRET_KEY ??= "test-secret-for-data-migrations-0123456789";
   await useTestDatabase();
   dm = await import("../src/lib/server/data-migrations.ts");
-  store = await import("../src/lib/server/store.ts");
   tracker = await import("../src/lib/server/repos/tracker.ts");
   profiles = await import("../src/lib/server/repos/profiles.ts");
   settings = await import("../src/lib/server/repos/settings.ts");
   workflows = await import("../src/lib/server/repos/workflows.ts");
   runs = await import("../src/lib/server/repos/runs.ts");
   db = (await import("@offerloop/database")).database();
-  const { openStorage } = await import("@offerloop/storage");
-  accounts = openStorage({ fileRoot: ".data", namespace: "accounts" });
-  redline = openStorage({ fileRoot: ".data", namespace: "redline" });
+  // offerloop_kv as earlier versions wrote it (nothing in the app writes it any more).
+  await db.$executeRawUnsafe(
+    "CREATE TABLE IF NOT EXISTS public.offerloop_kv (key text PRIMARY KEY, value text NOT NULL, updated_at timestamptz NOT NULL DEFAULT now())",
+  );
+  const { legacyKv } = await import("@offerloop/database/legacy-kv");
+  const writer = (ns) => ({
+    set: (key, value) => db.$executeRaw`
+      INSERT INTO public.offerloop_kv (key, value) VALUES (${`${ns}/${key}`}, ${JSON.stringify(value)})
+      ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()`,
+    get: (key) => legacyKv(ns).get(key),
+    keys: (prefix) => legacyKv(ns).keys(prefix),
+  });
+  platform = writer("platform");
+  accounts = writer("accounts");
+  redline = writer("redline");
   resumes = await import("@offerloop/resume-studio/server");
   learning = await import("../src/lib/server/repos/learning.ts");
   dsa = await import("../src/lib/server/repos/dsa.ts");
 });
 after(async () => {
   if (skipWithoutDb) return;
-  await (await import("@offerloop/storage")).closeStorage();
   await (await import("@offerloop/database")).closeDatabase();
 });
 const opts = { skip: skipWithoutDb };
@@ -69,7 +80,7 @@ async function seed(uid, { member = true } = {}) {
   const { seal } = await import("../src/lib/server/secret-box.ts");
   if (member) await accounts.set(`members/${uid}`, { uid, email: `${uid}@example.com`, role: "member", joinedAt: "2026-10-01T00:00:00.000Z", invite: "OL-1" });
   const wfId = `wf-${uid}`;
-  await store.platformStorage().set(`users/${uid}/automations`, {
+  await platform.set(`users/${uid}/automations`, {
     learning: [
       { key: "crewai", skill: "CrewAI", status: "learning", jobs: [{ title: "AI Eng", company: "Acme", url: "https://acme.example/ai", at: "2026-11-05T00:00:00.000Z" }], firstSeenAt: "2026-11-05T00:00:00.000Z", updatedAt: "2026-11-06T00:00:00.000Z", notesAt: "2026-11-06T00:00:00.000Z" },
       { key: "kafka", skill: "Kafka", status: "new", jobs: [], firstSeenAt: "2026-11-05T00:00:00.000Z", updatedAt: "2026-11-05T00:00:00.000Z" },
@@ -84,11 +95,11 @@ async function seed(uid, { member = true } = {}) {
     runs: [{ id: `run-${uid}`, workflowId: wfId, workflowName: "Daily", startedBy: "manual", status: "completed", startedAt: now, cursor: 1, steps: [], jobs: [] }],
     applyQueue: [{ id: `q-${uid}`, jobId: "Hirist:1", hiristId: "1", title: "T", company: "C", url: "https://www.hirist.tech/j/t-1", runId: `run-${uid}`, workflowName: "W", status: "queued", queuedAt: now, updatedAt: now }],
   });
-  await store.platformStorage().set(`users/${uid}/docs/profile`, {
+  await platform.set(`users/${uid}/docs/profile`, {
     updatedAt: now,
     value: { name: "Asha", headline: "Backend dev", targetRole: "Backend Engineer", experienceYears: 4, locations: ["Pune", "Remote"], minSalaryLpa: 20, skills: ["react", "ReactJS", "Golang", "Kafka Streams"], dealBreakers: ["Night shifts"], createdAt: "2026-09-01T00:00:00.000Z" },
   });
-  await store.platformStorage().set(`users/${uid}/docs/tracker`, {
+  await platform.set(`users/${uid}/docs/tracker`, {
     updatedAt: now,
     value: {
       cards: [card("c2"), card("c1", { status: "saved", events: [], notes: undefined, sample: true })],
@@ -99,8 +110,8 @@ async function seed(uid, { member = true } = {}) {
     },
   });
   // Learn notes, DSA progress and Resume Studio, each where it was kept.
-  await store.platformStorage().set(`users/${uid}/learn-notes/crewai`, NOTES);
-  await store.platformStorage().set(`users/${uid}/docs/dsa`, { updatedAt: now, value: { status: { "two-sum": "solved", "lru-cache": "revisit" }, saved: ["lru-cache", "two-sum", "3sum"] } });
+  await platform.set(`users/${uid}/learn-notes/crewai`, NOTES);
+  await platform.set(`users/${uid}/docs/dsa`, { updatedAt: now, value: { status: { "two-sum": "solved", "lru-cache": "revisit" }, saved: ["lru-cache", "two-sum", "3sum"] } });
   await seedWorkspace(uid, uid);
   return uid;
 }
@@ -218,13 +229,13 @@ test("copies everything once at startup, exactly, records it, and does nothing o
   const again = [];
   await dm.runDataMigrations((l) => again.push(l));
   assert.deepEqual(again, [], "nothing to do");
-  const doc = await store.platformStorage().get(`users/${uid}/automations`);
+  const doc = await platform.get(`users/${uid}/automations`);
   assert.equal(doc.workflows.length, 1);
-  assert.ok(await store.platformStorage().get(`users/${uid}/docs/tracker`));
+  assert.ok(await platform.get(`users/${uid}/docs/tracker`));
   assert.ok(await accounts.get(`members/${uid}`));
   assert.equal(doc.learning.length, 2);
-  assert.deepEqual(await store.platformStorage().get(`users/${uid}/learn-notes/crewai`), NOTES);
-  assert.ok(await store.platformStorage().get(`users/${uid}/docs/dsa`));
+  assert.deepEqual(await platform.get(`users/${uid}/learn-notes/crewai`), NOTES);
+  assert.ok(await platform.get(`users/${uid}/docs/dsa`));
   assert.deepEqual(await redline.get(`workspaces/${uid}/current_resume`), RESUME);
   assert.equal((await redline.keys(`workspaces/${uid}/versions/`)).length, 2);
   assert.ok(await redline.get(`workspaces/${uid}/chat`));
@@ -343,4 +354,162 @@ test("one person's damaged data is skipped and named; everyone else's is copied"
   assert.equal(await db.workflowRun.count({ where: { userId: good } }), 1);
   assert.ok(lines.some((l) => l.includes("couldn't read their data") && l.includes(bad)));
   assert.ok((await db.dataMigration.findUnique({ where: { name: "phase2-copy-kv" } })).finishedAt);
+});
+
+/* ── Phase 4 ── */
+
+const hex = (c, n = 64) => c.repeat(n);
+const inHours = (h) => new Date(Date.now() + h * 3600_000).toISOString();
+
+/** Phase 4's data, as it was kept in offerloop_kv, for a person seeded by seed(). */
+async function seedPhase4(uid, other) {
+  const doc = await platform.get(`users/${uid}/automations`);
+  await platform.set(`users/${uid}/automations`, {
+    ...doc,
+    agent: { keyHash: hex("a"), createdAt: "2026-11-01T00:00:00.000Z", lastSeenAt: "2026-11-02T00:00:00.000Z", problem: { message: "Logged out of Hirist", at: "2026-11-02T00:00:00.000Z" } },
+    approvalLinks: [
+      { hash: hex("1"), runId: `run-${uid}`, action: "approve", jobIds: "all", expiresAt: inHours(5) },
+      { hash: hex("2"), runId: `run-${uid}`, action: "approve", jobIds: ["Hirist:1"], expiresAt: inHours(5) },
+      { hash: hex("3"), runId: `run-${uid}`, action: "skip", jobIds: "all", expiresAt: inHours(-1) }, // expired
+      { hash: hex("4"), runId: `run-${other}`, action: "approve", jobIds: "all", expiresAt: inHours(5) }, // another person's run
+      { hash: hex("5"), runId: "run-gone", action: "approve", jobIds: "all", expiresAt: inHours(5) }, // no such run
+    ],
+  });
+  await accounts.set("invites", {
+    codes: [
+      { code: "OL-AAAA-0001", note: "for Priya", maxUses: 1, uses: 1, createdAt: "2026-10-01T00:00:00.000Z" },
+      { code: "ol-aaaa-0002", note: "group", maxUses: 0, uses: 7, createdAt: "2026-10-02T00:00:00.000Z", disabled: true },
+      { code: "" },
+    ],
+  });
+  await accounts.set(`pending/${hex("b", 40)}`, { code: "OL-AAAA-0002", at: "2026-11-01T00:00:00.000Z" });
+  await accounts.set("pending/not-a-hash", { code: "X" });
+  await platform.set("market", { marketScans: { "backend engineer": "2026-11-01T00:00:00.000Z", "data engineer": "2026-12-01T00:00:00.000Z" } });
+  await redline.set(`jd_cache/${hex("c")}`, { company: "Acme", role_title: "Backend" });
+  await redline.set(`jd_cache/v2-${hex("d")}`, { company: "Beta", role_title: "Data" });
+}
+
+test("phase 4: invites, sign-ups, the agent key, approval links, samples and JD analyses are copied exactly, once", opts, async () => {
+  await useTestDatabase();
+  const other = await seed(person());
+  const uid = await seed(person());
+  await seedPhase4(uid, other);
+  // A sample recorded after the old one: the later time stays.
+  const repoSalary = await import("../src/lib/server/repos/salary.ts");
+  await dm.copyMembers();
+  await repoSalary.markMarketScanned("data engineer", new Date("2026-12-10T00:00:00.000Z"));
+  const lines = [];
+  await dm.runDataMigrations((l) => lines.push(l));
+  assert.ok((await db.dataMigration.findUnique({ where: { name: "phase4-copy-kv" } }))?.finishedAt);
+
+  const codes = await db.inviteCode.findMany({ orderBy: { code: "asc" } });
+  assert.deepEqual(codes.map((c) => [c.code, c.note, c.maxUses, c.uses, c.disabled]), [["OL-AAAA-0001", "for Priya", 1, 1, false], ["OL-AAAA-0002", "group", 0, 7, true]]);
+  assert.equal(codes[0].createdAt.toISOString(), "2026-10-01T00:00:00.000Z");
+  const pending = await db.pendingSignup.findMany();
+  assert.deepEqual(pending.map((p) => [p.emailHash, p.code]), [[hex("b", 40), "OL-AAAA-0002"]]);
+
+  const agent = await db.agentKey.findUnique({ where: { userId: uid } });
+  assert.deepEqual([agent.keyHash, agent.lastSeenAt.toISOString(), agent.problem], [hex("a"), "2026-11-02T00:00:00.000Z", "Logged out of Hirist"]);
+  const auth = await import("../src/lib/server/repos/agent-keys.ts");
+  assert.equal((await auth.agentKeyOwner(hex("a"))).uid, uid);
+
+  const links = await db.approvalLink.findMany({ orderBy: { tokenHash: "asc" } });
+  assert.deepEqual(links.map((l) => [l.tokenHash, l.userId, l.action, l.jobIds]), [[hex("1"), uid, "approve", []], [hex("2"), uid, "approve", ["Hirist:1"]]], "only unexpired links for this person's own runs");
+
+  const scans = await db.salaryMarketScan.findMany({ orderBy: { role: "asc" } });
+  assert.deepEqual(scans.map((s) => [s.role, s.scannedAt.toISOString()]), [["backend engineer", "2026-11-01T00:00:00.000Z"], ["data engineer", "2026-12-10T00:00:00.000Z"]]);
+  assert.equal(await db.jdAnalysisCache.count(), 2);
+  assert.deepEqual((await db.jdAnalysisCache.findUnique({ where: { key: hex("c") } })).analysis, { company: "Acme", role_title: "Backend" });
+
+  // Changes after the copy are kept when it runs again (by hand, say).
+  const members = await import("../src/lib/server/auth/members.ts");
+  await members.setInviteDisabled("OL-AAAA-0001", true);
+  await auth.agentCheckedIn(uid, null);
+  for (const step of dm.STEPS) await step.run();
+  assert.equal((await db.inviteCode.findUnique({ where: { code: "OL-AAAA-0001" } })).disabled, true);
+  assert.equal((await db.agentKey.findUnique({ where: { userId: uid } })).problem, null);
+  assert.equal(await db.inviteCode.count(), 2);
+  assert.equal(await db.approvalLink.count(), 2);
+  assert.equal(await db.jdAnalysisCache.count(), 2);
+  // offerloop_kv is as it was.
+  assert.equal((await accounts.get("invites")).codes.length, 3);
+  assert.equal((await platform.get(`users/${uid}/automations`)).agent.keyHash, hex("a"));
+});
+
+test("phase 4: a key someone connected since isn't replaced, and nobody gets another's key", opts, async () => {
+  await useTestDatabase();
+  const other = await seed(person());
+  const uid = await seed(person());
+  await seedPhase4(uid, other);
+  await dm.copyMembers();
+  const auth = await import("../src/lib/server/repos/agent-keys.ts");
+  await auth.setAgentKey(uid, hex("e"));
+  // The other person (wrongly) has the same old hash in their document.
+  const doc = await platform.get(`users/${other}/automations`);
+  await platform.set(`users/${other}/automations`, { ...doc, agent: { keyHash: hex("e"), createdAt: now } });
+  await dm.copyAgents();
+  assert.equal((await db.agentKey.findUnique({ where: { userId: uid } })).keyHash, hex("e"), "the newer key stays");
+  assert.equal(await db.agentKey.findUnique({ where: { userId: other } }), null, "a hash is never shared");
+});
+
+test("the data from before accounts goes to the first admin, once, read only from offerloop_kv", opts, async () => {
+  await useTestDatabase();
+  const admin = person();
+  const later = person();
+  await (await import("./test-db.mjs")).addUsers(admin, later);
+  await platform.set("automations", {
+    workflows: [workflow(`wf-${admin}-old`)],
+    runs: [],
+    learning: [{ key: "rust", skill: "Rust", status: "new", jobs: [], firstSeenAt: now, updatedAt: now }],
+    agent: { keyHash: hex("f"), createdAt: now },
+    marketScans: { "sre": "2026-11-01T00:00:00.000Z" },
+  });
+  await platform.set("learn-notes/rust", NOTES);
+  await db.$executeRaw`DELETE FROM public.offerloop_kv WHERE key = 'platform/legacy-migrated'`;
+  const legacy = await import("../src/lib/server/legacy.ts");
+  await Promise.all([legacy.moveLegacyData(admin), legacy.moveLegacyData(admin)]);
+  await legacy.moveLegacyData(later);
+  assert.deepEqual(await legacy.legacyOwner(), { uid: admin, finished: true });
+  assert.equal(await db.workflow.count({ where: { userId: admin } }), 1);
+  assert.equal(await db.workflow.count({ where: { userId: later } }), 0, "only once, to the first");
+  assert.deepEqual(await learning.getStudyNotes(admin, "rust"), NOTES);
+  assert.equal((await db.agentKey.findUnique({ where: { userId: admin } })).keyHash, hex("f"));
+  assert.ok(await db.salaryMarketScan.findUnique({ where: { role: "sre" } }));
+  assert.ok(await platform.get("automations"), "left in offerloop_kv");
+  assert.equal(await platform.get("legacy-migrated"), null, "nothing written to offerloop_kv");
+  await db.$executeRaw`DELETE FROM public.offerloop_kv WHERE key IN ('platform/automations', 'platform/learn-notes/rust')`;
+});
+
+test("where an older version recorded the move in offerloop_kv, it's recorded in data_migrations", opts, async () => {
+  await useTestDatabase();
+  await platform.set("legacy-migrated", { to: "someone", at: "2026-09-01T00:00:00.000Z" });
+  const legacy = await import("../src/lib/server/legacy.ts");
+  assert.deepEqual(await legacy.legacyOwner(), { uid: "someone", finished: true });
+  const row = await db.dataMigration.findUnique({ where: { name: "legacy-owner" } });
+  assert.equal(row.finishedAt.toISOString(), "2026-09-01T00:00:00.000Z");
+  await db.$executeRaw`DELETE FROM public.offerloop_kv WHERE key = 'platform/legacy-migrated'`;
+});
+
+test("without offerloop_kv (removed, or a new install) every step finishes with nothing to copy", opts, async () => {
+  await useTestDatabase();
+  const { dropLegacyKv } = await import("./test-db.mjs");
+  const { legacyKv, legacyKvExists } = await import("@offerloop/database/legacy-kv");
+  const saved = await db.$queryRaw`SELECT key, value, updated_at FROM public.offerloop_kv`;
+  await dropLegacyKv();
+  try {
+    assert.equal(await legacyKvExists(), false);
+    assert.equal(await legacyKv("platform").get("market"), null);
+    assert.deepEqual(await legacyKv("redline").allKeys("workspaces/"), []);
+    const lines = [];
+    await dm.runDataMigrations((l) => lines.push(l));
+    for (const step of dm.STEPS) assert.ok((await db.dataMigration.findUnique({ where: { name: step.name } }))?.finishedAt, step.name);
+    assert.ok(lines.some((l) => l.includes("isn't there")));
+    // The copy functions themselves find nothing too (the copy script, run by hand).
+    for (const step of dm.STEPS) await step.run();
+  } finally {
+    await db.$executeRawUnsafe(
+      "CREATE TABLE IF NOT EXISTS public.offerloop_kv (key text PRIMARY KEY, value text NOT NULL, updated_at timestamptz NOT NULL DEFAULT now())",
+    );
+    for (const r of saved) await db.$executeRaw`INSERT INTO public.offerloop_kv (key, value, updated_at) VALUES (${r.key}, ${r.value}, ${r.updated_at})`;
+  }
 });

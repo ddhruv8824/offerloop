@@ -12,7 +12,6 @@ import { addUsers, addWorkflow, skipWithoutDb, TEST_DB, useTestDatabase } from "
 const test = skipWithoutDb ? (name) => nodeTest(name, { skip: skipWithoutDb }, () => {}) : nodeTest;
 if (TEST_DB) await useTestDatabase();
 
-const storage = await import("@offerloop/storage");
 const workflowsRepo = await import("../src/lib/server/repos/workflows.ts");
 const runsRepo = await import("../src/lib/server/repos/runs.ts");
 const engine = await import("../src/lib/server/automations/engine.ts");
@@ -385,6 +384,5 @@ test("people who left lose their timers at the next refresh", async () => {
 
 nodeTest.after(async () => {
   current?.stop();
-  await storage.closeStorage();
   await (await import("@offerloop/database")).closeDatabase();
 });

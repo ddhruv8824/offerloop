@@ -1,97 +1,119 @@
-// Server only. Moves the data from before accounts (one shared document) to its owner, once.
+// Server only. Gives the data from before accounts (one shared document in offerloop_kv) to its
+// owner, once:
+//   one-person install → the local user (at startup: data-migrations.ts, phase4-copy-kv);
+//   accounts           → the first admin (ADMIN_EMAILS) who signs in (auth/members.ts) — from
+//                        the old shared keys, or from the local user's old keys if the site ran
+//                        as a one-person install before.
 //
-// Before accounts, everything lived under "automations" (+ "learn-notes/<k>"). Now each person
-// has users/<uid>/…, and pay data is shared in "market". The old data goes:
-//   one-person install → the local user, on first use;
-//   accounts           → the first admin (ADMIN_EMAILS) who signs in — from the old keys, or
-//                        from the local user if the site ran as a one-person install meanwhile.
-// A marker ("legacy-migrated") records where it went, so it moves exactly once.
+// The data is copied into that person's rows (only what they don't have yet); offerloop_kv is
+// only read. Who got it is recorded in data_migrations, as the row "legacy-owner" (summary = the
+// person's id; finished_at once the copy is done), so it moves exactly once. Installs that moved
+// it before this table kept the record in offerloop_kv ("platform/legacy-migrated"): it's read
+// once and recorded here.
 
-import { databaseConfigured } from "@offerloop/database";
-import type { SalaryObservation } from "@/lib/salary";
+import { database, databaseConfigured } from "@offerloop/database";
+import { legacyKv } from "@offerloop/database/legacy-kv";
 import { authMode } from "./auth/config";
-import { recordObservations } from "./repos/salary";
+import { personSource, preAccountsSource, type OldUserData } from "./legacy-types";
+import { markMarketScanned, recordObservations } from "./repos/salary";
 import { seal } from "./secret-box";
-import { indexSet, platformStorage, type MarketData, type OldUserData, type StoreData } from "./store";
 
-const MARKER = "legacy-migrated";
-/** What the pre-accounts document held besides one person's data. */
-type LegacyMarket = { salaryObservations: SalaryObservation[]; marketScans: Record<string, string> };
-type Marker = { to: string; at: string };
-/** A person's document as it may be saved (with the parts that have tables now). */
-type UserDoc = StoreData & OldUserData;
+export const LEGACY_OWNER = "legacy-owner";
+
+type Owner = { uid: string; finished: boolean };
+
+/** Who has the data from before accounts, if anyone yet. */
+export async function legacyOwner(): Promise<Owner | null> {
+  const row = await database().dataMigration.findUnique({ where: { name: LEGACY_OWNER } });
+  if (row?.summary) return { uid: row.summary, finished: Boolean(row.finishedAt) };
+  // Recorded in offerloop_kv by an older version: record it here.
+  const old = await legacyKv("platform")
+    .get<{ to?: string; at?: string }>("legacy-migrated")
+    .catch(() => null);
+  if (!old?.to) return null;
+  const at = old.at && !Number.isNaN(Date.parse(old.at)) ? new Date(old.at) : new Date();
+  await database().$executeRaw`
+    INSERT INTO platform.data_migrations (name, started_at, finished_at, summary)
+    VALUES (${LEGACY_OWNER}, ${at}, ${at}, ${old.to}) ON CONFLICT (name) DO NOTHING`;
+  return legacyOwner();
+}
 
 let running: Promise<void> | null = null;
 
-/** Give the old data to `uid`, if nobody has it yet (or only the local user does). */
+/** Give the old data to `uid`, if nobody has it yet (or only the local user does). Throws if the copy fails. */
+export function moveLegacyData(uid: string): Promise<void> {
+  if (!databaseConfigured()) return Promise.resolve();
+  const next = (running ?? Promise.resolve()).catch(() => undefined).then(() => migrate(uid));
+  running = next;
+  return next;
+}
+
+/** moveLegacyData, with errors logged (signing in still works; it's tried again on the next sign-in). */
 export function adoptLegacyData(uid: string): Promise<void> {
-  const next = (running ?? Promise.resolve()).then(() => migrate(uid));
-  running = next.catch((err) => console.error("[legacy] migration failed:", err));
-  return running;
+  return moveLegacyData(uid).catch((err) => console.error("[legacy] the move of the data from before accounts failed (tried again next time):", err));
+}
+
+/** Claim the data for `uid`. False if someone else (not the local user) has it. */
+async function claim(uid: string, owner: Owner | null): Promise<boolean> {
+  const db = database();
+  if (!owner) {
+    const made = await db.$executeRaw`
+      INSERT INTO platform.data_migrations (name, started_at, summary) VALUES (${LEGACY_OWNER}, now(), ${uid})
+      ON CONFLICT (name) DO NOTHING`;
+    return made > 0 || (await legacyOwner())?.uid === uid;
+  }
+  if (owner.uid === uid) return true;
+  if (owner.uid !== "local") return false;
+  // From the local user to the first admin: only if nobody else took it meanwhile.
+  const moved = await db.$executeRaw`
+    UPDATE platform.data_migrations SET summary = ${uid}, started_at = now(), finished_at = NULL
+    WHERE name = ${LEGACY_OWNER} AND summary = 'local'`;
+  return moved > 0;
 }
 
 async function migrate(uid: string): Promise<void> {
-  const s = platformStorage();
-  const marker = await s.get<Marker>(MARKER);
-  if (marker?.to === uid) return;
-  if (marker && marker.to !== "local") return; // already someone's
-  if (marker?.to === "local" && uid === "local") return;
+  const owner = await legacyOwner();
+  if (owner?.uid === uid && owner.finished) return;
+  if (owner && owner.uid !== uid && (owner.uid !== "local" || uid === "local")) return;
+  const fromLocal = owner?.uid === "local" && uid !== "local";
+  if (!(await claim(uid, owner))) return;
 
-  // Where it is now: the old shared keys, or the local user's.
-  const fromLocal = marker?.to === "local";
-  const old = fromLocal ? await s.get<UserDoc>("users/local/automations") : await s.get<UserDoc & Partial<MarketData>>("automations");
-  if (!old) {
-    // Nothing to move (a fresh install): remember that, so we never look again.
-    if (!marker) await s.set(MARKER, { to: uid, at: new Date().toISOString() } satisfies Marker);
-    return;
-  }
-
-  // Pay data from postings belongs to everyone (the table; without a database it stays where it is).
-  if (!fromLocal) {
-    const legacy = old as UserDoc & Partial<LegacyMarket>;
-    if (legacy.salaryObservations?.length && databaseConfigured()) await recordObservations(legacy.salaryObservations, { keepExisting: true });
-    const market = (await s.get<MarketData>("market")) ?? { marketScans: {} };
-    await s.set("market", { ...market, marketScans: { ...(legacy.marketScans ?? {}), ...market.marketScans } });
-  }
-
-  const { salaryObservations: _o, marketScans: _m, ...mine } = old as UserDoc & Partial<LegacyMarket>;
-  // Data from older versions may lack newer fields: start from the defaults.
-  const data: UserDoc = { learning: [], approvalLinks: [], ...(mine as Partial<UserDoc>) };
-
-  // Signal settings that lived in the environment become this person's own (key encrypted).
-  if (!data.signal && authMode() === "accounts" && uid !== "local") {
-    const phone = process.env.SIGNAL_PHONE?.trim();
-    const apikey = process.env.SIGNAL_CALLMEBOT_KEY?.trim();
-    if (phone && apikey) {
-      try {
-        data.signal = { phone, keyBox: seal(apikey), savedAt: new Date().toISOString() };
-      } catch (err) {
-        console.warn("[legacy] couldn't move the Signal settings:", err instanceof Error ? err.message : err);
+  const kv = legacyKv("platform");
+  const source = fromLocal ? personSource("local") : preAccountsSource;
+  const old = await kv.get<OldUserData>(source.automations);
+  if (old) {
+    // Pay data from postings belongs to everyone.
+    if (!fromLocal) {
+      if (old.salaryObservations?.length) await recordObservations(old.salaryObservations, { keepExisting: true });
+      for (const [role, at] of Object.entries(old.marketScans ?? {})) {
+        if (!Number.isNaN(Date.parse(at))) await markMarketScanned(role, new Date(at));
       }
     }
-  }
 
-  const target = `users/${uid}/automations`;
-  const moved = !(await s.get(target));
-  if (moved) await s.set(target, data);
-  // Their PC agent keeps working: the key's index entry now points to them.
-  if (data.agent?.keyHash) await indexSet("agent-keys", data.agent.keyHash, { uid });
+    // Signal settings that lived in the environment become this person's own (key encrypted).
+    const extra: Partial<OldUserData> = {};
+    if (!old.signal && authMode() === "accounts" && uid !== "local") {
+      const phone = process.env.SIGNAL_PHONE?.trim();
+      const apikey = process.env.SIGNAL_CALLMEBOT_KEY?.trim();
+      if (phone && apikey) {
+        try {
+          extra.signal = { phone, keyBox: seal(apikey), savedAt: new Date().toISOString() };
+        } catch (err) {
+          console.warn("[legacy] couldn't move the Signal settings:", err instanceof Error ? err.message : err);
+        }
+      }
+    }
 
-  // Study notes, and (from the local user) synced browser documents.
-  const notesFrom = fromLocal ? "users/local/learn-notes/" : "learn-notes/";
-  for (const entry of await s.list(notesFrom)) await s.set(`users/${uid}/learn-notes/${entry.key.split("/").pop()}`, entry.value);
-  if (fromLocal) for (const entry of await s.list("users/local/docs/")) await s.set(`users/${uid}/docs/${entry.key.split("/").pop()}`, entry.value);
-
-  // Workflows, runs, settings, the profile and the Tracker live in tables now: copy them in
-  // (the old copies stay in the document, unread). Needs the person's users row — which they
-  // have: this runs once they're a member, or for the one-person install's user.
-  if (moved && databaseConfigured()) {
+    // Into the tables: workflows, runs, settings, the profile, the Tracker, Learn, DSA, the job
+    // agent's key and its approval links. Needs the person's users row — which they have: this
+    // runs once they're a member, or for the one-person install's user.
     if (uid === "local") await (await import("./repos/users")).ensureLocalUser({ id: "local", email: "you@localhost" });
     const copy = await import("./data-migrations");
-    await copy.copyPersonIn(uid);
-    await copy.copyStudyIn(uid);
+    await copy.copyPersonIn(uid, source, extra);
+    await copy.copyStudyIn(uid, source);
+    await copy.copyAgentIn(uid, source);
   }
 
-  await s.set(MARKER, { to: uid, at: new Date().toISOString() } satisfies Marker);
-  console.log(`[legacy] moved the data from before accounts to ${uid}${fromLocal ? " (from the local user)" : ""}`);
+  await database().dataMigration.updateMany({ where: { name: LEGACY_OWNER, summary: uid }, data: { finishedAt: new Date() } });
+  if (old) console.log(`[legacy] copied the data from before accounts to ${uid}${fromLocal ? " (from the local user)" : ""}`);
 }

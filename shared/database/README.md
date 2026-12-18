@@ -1,21 +1,21 @@
 # @offerloop/database
 
-The platform's relational tables (Postgres, through Prisma). Data is moving here from the
-`offerloop_kv` key/value table one feature at a time; `@offerloop/storage` keeps serving the
-rest until it has all moved.
+The platform's tables (Postgres, through Prisma), in the `platform` schema. All of Offerloop's
+data is here: nothing is saved in files or in the old `offerloop_kv` key/value table any more.
 
 | Phase | Tables |
 |---|---|
-| 1 (done) | `salary_observations`, `apply_queue`, `workflow_runs` |
-| 2 (done) | `users`, `career_profiles`, `skills`, `user_skills`, `user_settings`, `workflows`, `workflow_seen_jobs`, `applications`, `application_events`, `email_detections` |
-| 3 (now) | `resume_workspaces`, `resume_versions`, `resume_ai_runs`, `learning_items`, `dsa_progress` |
-| 4 | invite codes, agent credentials, approval tokens, AI caches (and the salary scan times, `market`) |
-| last | remove `offerloop_kv` |
+| 1 | `salary_observations`, `apply_queue`, `workflow_runs` |
+| 2 | `users`, `career_profiles`, `skills`, `user_skills`, `user_settings`, `workflows`, `workflow_seen_jobs`, `applications`, `application_events`, `email_detections` |
+| 3 | `resume_workspaces`, `resume_versions`, `resume_ai_runs`, `learning_items`, `dsa_progress` |
+| 4 | `invite_codes`, `pending_signups`, `agent_keys`, `approval_links`, `salary_market_scans`, `jd_analysis_cache` |
+
+Plus `data_migrations` (which one-time copy steps have run) and Prisma's `_prisma_migrations`.
 
 ## Rules
 
 - **Tables live in the `platform` Postgres schema**, migration history included. That keeps them apart from
-  `offerloop_kv` and from the job agent's own Prisma tables (`services/job-agent`, its own
+  the old `public.offerloop_kv` and from the job agent's own Prisma tables (`services/job-agent`, its own
   schema and migrations), and out of Supabase's public REST API.
 - **Naming:** models are singular PascalCase, tables plural snake_case, columns snake_case.
 - **Ids and times:** ids are text and times are `timestamptz`.
@@ -32,32 +32,87 @@ rest until it has all moved.
   Resume Studio workspace in. Runs lock their row instead.
 - **Keys stay encrypted:** `user_settings.signal_key_box` and `ai_key_box` hold what
   `secret-box.ts` sealed (AES-GCM with `SECRET_KEY`), never the key itself.
+- **Secrets that prove who you are are stored as hashes only:** the job agent's key
+  (`agent_keys.key_hash`, sha256), one-tap approval links (`approval_links.token_hash`, sha256)
+  and the email behind a pending sign-up (`pending_signups.email_hash`). The secret itself is
+  shown once and never saved.
+- **Counters change in one statement:** an invite code's use is `UPDATE … SET uses = uses + 1
+  WHERE … uses < max_uses`, so two people can't both take its last use.
 
-## What's in the tables (phases 2 and 3)
+## The tables
 
 ```
 users ─┬─ career_profiles (1:1) ── user_skills ── skills (one row per skill, seeded from the catalogue)
        ├─ user_settings (1:1)     Signal + AI keys (encrypted), Gmail and Tracker flags
+       ├─ agent_keys (1:1)        the job agent's key (sha256, unique), last check-in, what it's stuck on
        ├─ workflows ─┬─ workflow_seen_jobs
        │             └─ workflow_runs (workflow_id set to null when the workflow is deleted)
+       │                   └─ approval_links   one-tap approve/skip links (sha256), 24 h, per run;
+       │                                       (run_id, user_id) → workflow_runs (id, user_id)
        ├─ apply_queue ── workflow_runs
        ├─ applications ── application_events     the Tracker: one row per card and per timeline line
        ├─ email_detections                        every Gmail message a scan looked at; suggestions
        ├─ resume_workspaces (1:1)  the uploaded resume (parsed) and the master profile, JSONB
        ├─ resume_versions          one tailored resume per job: list columns + the rest as JSONB
-       ├─ resume_ai_runs           step log of each tailoring run (newest 30) and chat turn (newest 100;
-       │                           a turn's message and reply are the chat's memory)
+       ├─ resume_ai_runs           step log of each tailoring run (newest 30) and chat turn (newest 100)
        ├─ learning_items           the Learn list, with each tool's study notes (JSONB) in its row
-       └─ dsa_progress             one row per question marked or on "My list" (saved_at keeps its order)
+       └─ dsa_progress             one row per question marked or on "My list"
+
+Shared (no owner):
+  invite_codes          codes from the Admin page: uses, limit, turned off (INVITE_CODES from the
+                        environment aren't rows); users.invite is the code each member joined with
+  pending_signups       a code entered at sign-up, by the email's hash, until the first sign-in
+  salary_observations   pay published in postings (newest 4,000, 120 days)
+  salary_market_scans   when each role's wide salary sample last ran
+  jd_analysis_cache     Resume Studio's job-description analyses, by the hash of the JD text
+  data_migrations       one-time copy steps that have run; "legacy-owner" = who got the data
+                        from before accounts
 ```
+
+| Table | Holds | Keys and rules |
+|---|---|---|
+| `users` | Members: email, role, when they joined, the invite they used | PK id (Supabase Auth id, or `local`) |
+| `career_profiles` | The profile: target role, experience, locations, pay, deal-breakers | PK user_id → users |
+| `skills`, `user_skills` | One row per skill; a person's skills in order | unique skill key; PK (user_id, skill_id) |
+| `user_settings` | Signal and AI keys (encrypted), last Signal message, Gmail and Tracker flags | PK user_id → users |
+| `workflows` | Automations: trigger, steps (JSONB), schedule | PK id; user_id → users |
+| `workflow_seen_jobs` | Jobs a workflow has already offered | PK (workflow_id, job_id) |
+| `workflow_runs` | Every run: status, steps, jobs (JSONB) | PK id; unique (user_id, workflow_id, scheduled_for): a time slot starts once |
+| `apply_queue` | Hirist jobs waiting for the PC agent, and their result | PK id; per-user lock |
+| `applications`, `application_events` | The Tracker's cards and their timelines | PK (user_id, id) |
+| `email_detections` | Gmail messages a scan looked at, and suggestions | PK (user_id, message_id) |
+| `resume_workspaces` | Uploaded resume and master profile | PK user_id |
+| `resume_versions` | Tailored resumes | PK (user_id, id) |
+| `resume_ai_runs` | Tailoring logs and chat turns | PK (user_id, id); newest 30 / 100 kept |
+| `learning_items` | The Learn list with study notes | PK (user_id, key) |
+| `dsa_progress` | DSA status and "My list" | PK (user_id, slug) |
+| `invite_codes` | Admin-made invite codes | PK code (upper case); uses ≤ max_uses (0 = unlimited) |
+| `pending_signups` | A code held for an email until it's confirmed | PK email_hash (40 hex); taken with `DELETE … RETURNING` |
+| `agent_keys` | The job agent's key | PK user_id → users; unique key_hash (64 hex) |
+| `approval_links` | One-tap approval links | PK token_hash (64 hex); (run_id, user_id) → workflow_runs, so a link can only name its owner's run; removed with the run; expired ones cleared when new ones are made; newest 200 per person |
+| `salary_observations` | Pay from postings | PK job_id |
+| `salary_market_scans` | When each role was last sampled (twice a day at most) | PK role; a later time always wins |
+| `jd_analysis_cache` | JD analyses (shared: the same JD gives the same analysis) | PK key (analysis version + sha256 of the JD) |
+| `data_migrations` | One-time copy steps; who got the data from before accounts | PK name |
 
 Resume Studio (`modules/resume-studio`) uses these tables through `@offerloop/database` too; its
 "workspace" is the person's user id (the platform pins every request to it).
 
-Still in `offerloop_kv` until phase 4: invite codes and pending sign-ups, the job agent's key and
-approval links (with their lookup indexes), the AI job-description analysis cache
-(`redline/jd_cache/…`) and the salary scan times (`market`). Everything already moved also keeps
-its old copy there, unread, until the last step removes `offerloop_kv` (with your approval).
+## Data from older versions (offerloop_kv)
+
+Older versions kept everything in one key/value table, `public.offerloop_kv` (or JSON files in a
+folder, for an install without a database). On start, the server copies it into these tables
+once (`apps/platform/src/lib/server/data-migrations.ts`); after that nothing reads it except
+`legacy-kv.ts`, read-only, for that copy:
+
+- `@offerloop/database/legacy-kv` reads `offerloop_kv` (or, with `useLegacyFolder`, a folder) and
+  finds nothing once the table is gone.
+- `apps/platform/scripts/copy-kv-to-tables.ts` runs the copy again by hand (`--from-folder` for
+  files).
+- `apps/platform/scripts/offerloop-kv.ts` checks that everything reached the tables, backs the old
+  table up, and removes it when you say so (see
+  [deploy/RENDER.md](../../deploy/RENDER.md#removing-offerloop_kv-the-old-data-table-optional)).
+  Nothing removes it by itself.
 
 ## Local setup
 
@@ -83,12 +138,16 @@ The Docker image runs `prisma migrate deploy` before starting the server wheneve
 is set. If a migration fails, the new server doesn't start, and Render keeps the old one running. Use
 Supabase's **Session pooler** string: the direct connection is IPv6-only and fails from Render.
 
-Copying existing data from `offerloop_kv` into new tables happens by itself: on start, the server
-runs each step in `apps/platform/src/lib/server/data-migrations.ts` that hasn't finished yet,
-before it serves anything. The table `platform.data_migrations` records each finished step, so a
-step runs once. Two servers starting together can't both run it. A step that fails is logged
-(`[data] …`) and tried again on the next start. Nothing is ever deleted from `offerloop_kv`, and
-a person's damaged document is skipped and named in the log.
+Copying data from an older version (`offerloop_kv`) into the tables happens by itself: on start,
+the server runs each step in `apps/platform/src/lib/server/data-migrations.ts` that hasn't
+finished yet, before it serves anything. The table `platform.data_migrations` records each
+finished step, so a step runs once. Two servers starting together (Render runs the old and new
+side by side during a deploy) can't both run it: each claims it first, and a claim left by a
+server that stopped midway is taken over after 10 minutes. A step that fails is logged
+(`[data] …`) and tried again on the next start, with the steps after it. Every step only adds
+rows that are missing, so running it again never duplicates or overwrites anything. Nothing is
+ever deleted from `offerloop_kv`, and a person's damaged document is skipped and named in the
+log. Without `offerloop_kv` (a new install, or after you removed it) the steps finish at once.
 
 To run the copy by hand (safe to repeat):
 

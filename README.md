@@ -68,7 +68,7 @@ Set in `apps/platform/.env.local` locally, or in your host's environment.
 | `ADMIN_EMAILS` | Comma-separated admins: no invite needed, Admin page (invites, members). The first admin to sign in inherits the data from before accounts. |
 | `INVITE_CODES` | Optional codes that always work. Others are made on the Admin page. |
 | `SIGNUP_MODE` | `open` = anyone can sign up. Default: invite-only. |
-| `DATABASE_URL` | Postgres (e.g. Supabase session pooler). Required: members, profiles, workflows, runs, the Tracker and settings are tables (`shared/database`); the rest is still in `offerloop_kv` until it moves. |
+| `DATABASE_URL` | Postgres (e.g. Supabase session pooler). Required: everything is saved in its tables (`shared/database`). |
 | `DATABASE_POOL_MAX` | Connections the database tables may use per server (default 3). |
 | `PUBLIC_URL` | The site's address (redirects, Signal links). On Render, `RENDER_EXTERNAL_URL` is used. |
 | `SUPPORT_EMAIL` | Contact shown in the privacy policy and terms. |
@@ -86,7 +86,7 @@ offerloop/
 │   ├── content/docs/       The user guide (Markdown, rendered at /docs)
 │   └── content/legal/      Privacy policy and terms
 ├── modules/resume-studio/  Resume Studio: the UI + its engine (@offerloop/resume-studio/server)
-├── shared/storage/         Key → JSON storage: files, or one Postgres table (offerloop_kv)
+├── shared/database/        The Postgres tables (Prisma schema, migrations, the client)
 ├── services/job-agent/     The Hirist agent that runs on a user's PC
 └── Dockerfile              One image, one process
 ```
@@ -101,13 +101,16 @@ offerloop/
   tied to the person's user id: profile, settings, workflows and runs, the Tracker, the Hirist
   queue, Resume Studio (resume, master profile, tailored versions, run and chat logs), the Learn
   list with its study notes, and DSA progress. The browser keeps copies of the profile, Tracker
-  and DSA progress to show them instantly (`src/lib/sync.ts`). Still in the key/value store
-  (`src/lib/server/store.ts`) until phase 4: approval links and the job agent's key
-  (`users/<uid>/automations`, with `index/agent-keys/<hash>` and `index/approval-links/<hash>`),
-  invites, `market` (when each salary scan ran) and Resume Studio's JD-analysis cache.
+  and DSA progress to show them instantly (`src/lib/sync.ts`). Shared tables hold invite codes,
+  codes waiting for an email to be confirmed, the job agent's key (a hash) and one-tap approval
+  links (hashes), when each salary sample ran, and Resume Studio's JD-analysis cache. The full
+  list is in [shared/database/README.md](shared/database/README.md).
 - **Resume Studio** is pinned to the account's workspace, the user id (`handleRedlineRequest(..., { workspace })`).
-- **Old single-user data** moves once (`src/lib/server/legacy.ts`): to the local user on a
-  one-person install, then to the first admin who signs in.
+- **Data from older versions** (the `offerloop_kv` table, or files for an install without a
+  database) is copied into the tables once, at startup (`src/lib/server/data-migrations.ts`); the
+  data from before accounts goes to the local user, or the first admin who signs in
+  (`src/lib/server/legacy.ts`). The old table is only read, and removed only by you
+  ([deploy/RENDER.md](deploy/RENDER.md#removing-offerloop_kv-the-old-data-table-optional)).
 
 ### Job Finder
 
@@ -147,6 +150,6 @@ restricted: up to 100 test users until Google verifies the app.
 | --- | --- |
 | `pnpm dev` | The app in development (:3100) |
 | `pnpm build` / `pnpm start` | Production build / server |
-| `pnpm test` | Platform, Resume Studio and storage tests (`TEST_DATABASE_URL` = a throwaway Postgres also runs the database tests) |
+| `pnpm test` | Platform and Resume Studio tests (`TEST_DATABASE_URL` = a throwaway Postgres also runs the database tests) |
 | `pnpm typecheck` | TypeScript checks in every package |
 | `cd services/job-agent && npm run connect` | The Hirist agent once (`-- --dry-run` to click nothing) |

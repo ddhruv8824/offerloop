@@ -11,8 +11,11 @@ services:
     build: ..
     restart: unless-stopped
     env_file: .env
+    # Data is saved in the database (DATABASE_URL in .env). Installs from before that kept it in
+    # this volume: it's mounted read-only so the copy script can bring it in (deploy/ORACLE.md),
+    # and never deleted. A new install can leave it empty.
     volumes:
-      - offerloop-data:/data # workflows + Resume Studio workspaces; survives rebuilds
+      - offerloop-data:/data:ro
     expose:
       - "3100" # reachable by Caddy only, not from the internet
 

@@ -122,7 +122,7 @@ export async function addJobsToLearn(
 }
 
 /**
- * Copy a Learn list from the key/value store (from before this table), with the notes found
+ * Copy a Learn list from offerloop_kv (from before this table), with the notes found
  * for its tools. Adds only the tools this person doesn't have, and notes only where there are
  * none, so running it again changes nothing.
  */

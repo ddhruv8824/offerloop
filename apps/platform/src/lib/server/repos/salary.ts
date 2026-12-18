@@ -86,3 +86,18 @@ export async function listObservations(now = Date.now()): Promise<SalaryObservat
 export function clearSalaryCache() {
   g.__offerloopSalaryCache = null;
 }
+
+// ---- Wide market samples (salary_market_scans): when each role was last sampled. ----
+
+/** When this role (lower-cased) was last sampled, if ever. */
+export async function lastMarketScan(role: string): Promise<Date | null> {
+  const row = await database().salaryMarketScan.findUnique({ where: { role } });
+  return row?.scannedAt ?? null;
+}
+
+/** Record a sample for this role (lower-cased). An earlier time never replaces a later one. */
+export async function markMarketScanned(role: string, at = new Date()): Promise<void> {
+  await database().$executeRaw`
+    INSERT INTO platform.salary_market_scans (role, scanned_at) VALUES (${role}, ${at})
+    ON CONFLICT (role) DO UPDATE SET scanned_at = GREATEST(platform.salary_market_scans.scanned_at, EXCLUDED.scanned_at)`;
+}

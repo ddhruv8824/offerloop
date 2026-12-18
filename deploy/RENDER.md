@@ -43,8 +43,8 @@ from the one before.
 > Database → **Reset database password** to one with only letters and numbers.
 
 You don't need to create any tables: on every start the server applies its migrations (the
-`platform` schema) and creates `offerloop_kv`, then copies any older data into the new tables once
-(look for `[data] … done` in the logs).
+`platform` schema), then copies any data from older versions (the `offerloop_kv` table) into the
+tables once (look for `[data] … done` in the logs).
 
 ## 2. Render: deploy the app
 
@@ -118,8 +118,55 @@ You don't need to create any tables: on every start the server applies its migra
 | Deploy new code | Push to `main` — Render deploys it automatically |
 | See logs | Render → offerloop → **Logs** |
 | Change a setting | Render → offerloop → **Environment** → edit → save |
-| See your data | Supabase → **Table Editor** → schema `platform` (users, workflows, applications, resume_versions, learning_items…) and `offerloop_kv` for the rest |
+| See your data | Supabase → **Table Editor** → schema `platform` (users, workflows, applications, resume_versions, learning_items, invite_codes…) |
 | Own domain | Render → **Settings → Custom Domains**, then set `PUBLIC_URL` to `https://` + it (under a path: [see below](#under-a-path-on-your-own-domain-eg-examplecomofferloop)) |
+
+## Removing offerloop_kv (the old data table, optional)
+
+Older versions kept everything in one table, `public.offerloop_kv`. The site no longer reads or
+writes it: on start it copied everything into the `platform` tables (once). The old table stays
+until **you** remove it. Do this only once the site has run on this version and you've checked
+your data. On your PC, in the repository:
+
+```bash
+cd apps/platform
+export DATABASE_URL="<the Session pooler string>"
+```
+
+1. **Check.** Every line should say `ok`:
+
+   ```bash
+   npx tsx scripts/offerloop-kv.ts verify
+   ```
+
+   A `MISS` line names what isn't in the tables. The usual reason is in brackets (e.g. a workflow
+   you deleted since). If the copy steps aren't finished, restart the service, or run
+   `npx tsx scripts/copy-kv-to-tables.ts` (safe to repeat) and check again.
+   Writes the old version made *during* the deploy (a few seconds) can be missing: running the
+   copy script again brings them in.
+
+2. **Back up** (two copies: one this script can restore, one plain SQL):
+
+   ```bash
+   npx tsx scripts/offerloop-kv.ts backup --out offerloop_kv-backup.jsonl
+   pg_dump "$DATABASE_URL" --table=public.offerloop_kv --data-only --column-inserts > offerloop_kv-backup.sql
+   ```
+
+   Keep both files private (they hold your old data; saved keys inside stay encrypted).
+
+3. **Use the site** for a while (sign in, run a workflow, open Resume Studio, Learn and DSA).
+
+4. **Remove** the table:
+
+   ```bash
+   npx tsx scripts/offerloop-kv.ts drop --backup offerloop_kv-backup.jsonl --yes-drop-offerloop-kv
+   ```
+
+   It refuses unless every copy step has finished and the backup holds exactly what the table
+   holds now (same rows, same values); then it removes only `public.offerloop_kv`.
+
+If you ever need it back: `npx tsx scripts/offerloop-kv.ts restore --backup offerloop_kv-backup.jsonl`
+(or `psql "$DATABASE_URL" -f offerloop_kv-backup.sql` after creating the table).
 
 ## Under a path on your own domain (e.g. example.com/offerloop)
 

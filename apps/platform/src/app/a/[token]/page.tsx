@@ -3,7 +3,7 @@ import { Check, X } from "lucide-react";
 import { Logo } from "@/components/Logo";
 import { Button, Card } from "@/components/ui";
 import { linkJobIds } from "@/lib/server/approval-links";
-import { lookupApprovalLink } from "@/lib/server/approval-lookup";
+import { lookupApprovalLink } from "@/lib/server/repos/approval-links";
 import { getRun } from "@/lib/server/repos/runs";
 import { withBase } from "@/lib/base-path";
 

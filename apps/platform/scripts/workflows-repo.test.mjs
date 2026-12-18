@@ -17,7 +17,6 @@ before(async () => {
 after(async () => {
   if (skipWithoutDb) return;
   events.setScheduleListener(null);
-  await (await import("@offerloop/storage")).closeStorage();
   await (await import("@offerloop/database")).closeDatabase();
 });
 const opts = { skip: skipWithoutDb };

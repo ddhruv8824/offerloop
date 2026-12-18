@@ -127,6 +127,7 @@ enum RunStartedBy {
 ///   (user_id) WHERE status = 'running'
 model WorkflowRun {
   id             String         @id
+  approvalLinks  ApprovalLink[]
   userId         String         @map("user_id")
   user           User           @relation(fields: [userId], references: [id], onDelete: Cascade)
   /// The workflow. Set to null when the workflow is deleted (the run stays in the history).
@@ -163,6 +164,7 @@ model WorkflowRun {
   @@unique([userId, workflowId, scheduledFor])
   @@index([userId, startedAt(sort: Desc)])
   @@index([userId, workflowId, status])
+  @@unique([id, userId])
   @@map("workflow_runs")
   @@schema("platform")
 }
@@ -216,6 +218,8 @@ model User {
   resumeAiRuns    ResumeAiRun[]
   learningItems   LearningItem[]
   dsaProgress     DsaProgress[]
+  agentKey        AgentKey?
+  approvalLinks   ApprovalLink[]
 
   @@index([email])
   @@map("users")
@@ -590,5 +594,106 @@ model DsaProgress {
 
   @@id([userId, slug])
   @@map("dsa_progress")
+  @@schema("platform")
+}
+
+/* ── Phase 4: invites, the job agent's key, approval links, shared caches ── */
+
+/// An invite code an admin made. Codes from the INVITE_CODES setting aren't rows: they always
+/// work and never run out. Who joined with which code is users.invite.
+model InviteCode {
+  /// Upper case, e.g. "OL-1A2B-3C4D".
+  code      String   @id
+  note      String   @default("")
+  /// 0 = unlimited.
+  maxUses   Int      @default(0) @map("max_uses")
+  uses      Int      @default(0)
+  disabled  Boolean  @default(false)
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  @@index([createdAt(sort: Desc)])
+  @@map("invite_codes")
+  @@schema("platform")
+}
+
+/// A code entered at sign-up, held for that email until its first sign-in (after confirming the
+/// email) makes them a member; then the row goes. Only a hash of the email is kept.
+model PendingSignup {
+  /// sha256 of the lower-case email (first 40 hex characters).
+  emailHash String   @id @map("email_hash")
+  code      String
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  @@map("pending_signups")
+  @@schema("platform")
+}
+
+/// The key the job agent on someone's PC signs in with (one per person; a new one replaces it).
+/// Only its sha256 is stored, and the agent's last check-in and what it's stuck on.
+model AgentKey {
+  userId         String    @id @map("user_id")
+  user           User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  keyHash        String    @unique @map("key_hash")
+  createdAt      DateTime  @map("created_at") @db.Timestamptz(3)
+  lastSeenAt     DateTime? @map("last_seen_at") @db.Timestamptz(3)
+  /// Why it couldn't apply on its last try (e.g. logged out of Hirist); cleared once it works again.
+  problem        String?
+  problemAt      DateTime? @map("problem_at") @db.Timestamptz(3)
+
+  @@map("agent_keys")
+  @@schema("platform")
+}
+
+enum ApprovalAction {
+  approve
+  skip
+
+  @@map("approval_action")
+  @@schema("platform")
+}
+
+/// A one-tap approve/skip link sent in a Signal message, for one waiting run. Only the sha256 of
+/// its secret is stored. Works for 24 hours, and goes once the run is approved or skipped (or
+/// new links are made for it); with the run when it's deleted.
+model ApprovalLink {
+  tokenHash String         @id @map("token_hash")
+  userId    String         @map("user_id")
+  user      User           @relation(fields: [userId], references: [id], onDelete: Cascade)
+  runId     String         @map("run_id")
+  /// The run, which must be this person's (the key includes user_id).
+  run       WorkflowRun    @relation(fields: [runId, userId], references: [id, userId], onDelete: Cascade)
+  action    ApprovalAction
+  /// The jobs it approves; empty = every job in the run (and for "skip").
+  jobIds    String[]       @map("job_ids")
+  expiresAt DateTime       @map("expires_at") @db.Timestamptz(3)
+  createdAt DateTime       @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  @@index([userId, createdAt])
+  @@index([runId])
+  @@index([expiresAt])
+  @@map("approval_links")
+  @@schema("platform")
+}
+
+/// What the AI read from a job description (company, role, skills, keywords), shared by
+/// everyone: the same description is never analysed twice. Keyed by the analysis version and
+/// the sha256 of the normalised description; holds nothing about the person who pasted it.
+model JdAnalysisCache {
+  key       String   @id
+  analysis  Json
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  @@map("jd_analysis_cache")
+  @@schema("platform")
+}
+
+/// When each role's wide salary sample last ran (shared by everyone; the pay is in
+/// salary_observations). A role is sampled again only after a while.
+model SalaryMarketScan {
+  /// The role keyword, lower case.
+  role      String   @id
+  scannedAt DateTime @map("scanned_at") @db.Timestamptz(3)
+
+  @@map("salary_market_scans")
   @@schema("platform")
 }

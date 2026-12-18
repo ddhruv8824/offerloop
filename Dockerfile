@@ -2,7 +2,7 @@
 # engine runs inside it, so there is nothing else to start.
 #
 #   docker build -t offerloop .
-#   docker run -p 3100:3100 -v offerloop-data:/data --env-file apps/platform/.env.local offerloop
+#   docker run -p 3100:3100 --env-file apps/platform/.env.local offerloop   (DATABASE_URL must be set)
 
 FROM node:22-slim AS build
 WORKDIR /app
@@ -15,7 +15,6 @@ RUN apt-get update && apt-get install -y --no-install-recommends openssl && rm -
 COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
 COPY apps/platform/package.json apps/platform/
 COPY modules/resume-studio/package.json modules/resume-studio/
-COPY shared/storage/package.json shared/storage/
 COPY services/job-agent/package.json services/job-agent/
 # The database package generates its Prisma client on install, from its schema.
 COPY shared/database ./shared/database
@@ -41,16 +40,13 @@ ARG BASE_PATH=""
 ARG PORTFOLIO_URL=""
 WORKDIR /app/apps/platform
 
-# Saved workflows (automations.json) and Resume Studio workspaces (redline/) live in /data —
-# or in a Postgres database (e.g. Supabase) when DATABASE_URL is set.
+# Everything is saved in the Postgres database DATABASE_URL names (e.g. Supabase): nothing on disk.
 ENV NODE_ENV=production \
     BASE_PATH=$BASE_PATH \
     PORTFOLIO_URL=$PORTFOLIO_URL \
     PORT=3100 \
-    OFFERLOOP_DATA_DIR=/data \
     NEXT_TELEMETRY_DISABLED=1
 
-# Without DATABASE_URL, mount a persistent disk or volume at /data.
 EXPOSE 3100
 
 # With a database, bring its tables up to date first (shared/database/prisma/migrations). If a

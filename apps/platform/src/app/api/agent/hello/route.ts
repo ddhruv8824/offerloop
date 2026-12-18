@@ -1,6 +1,6 @@
 import { agentSeen, agentUser, notAgent } from "@/lib/server/agent-auth";
 import { checkIn } from "@/lib/server/repos/apply-queue";
-import { updateStore } from "@/lib/server/store";
+import { agentCheckedIn } from "@/lib/server/repos/agent-keys";
 
 export const dynamic = "force-dynamic";
 
@@ -23,11 +23,6 @@ export async function POST(req: Request) {
   if (!uid) return notAgent();
   const body = (await req.json().catch(() => ({}))) as { problem?: unknown };
   const problem = typeof body.problem === "string" && body.problem.trim() ? body.problem.trim().slice(0, 300) : null;
-  await updateStore(uid, (data) => {
-    if (!data.agent) return;
-    data.agent.lastSeenAt = new Date().toISOString();
-    if (problem) data.agent.problem = { message: problem, at: data.agent.lastSeenAt };
-    else delete data.agent.problem;
-  });
+  await agentCheckedIn(uid, problem);
   return Response.json({ ok: true });
 }

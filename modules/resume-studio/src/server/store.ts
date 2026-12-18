@@ -3,19 +3,17 @@
 //   resume_workspaces   the uploaded resume and the master profile (one row)
 //   resume_versions     one tailored resume per job description
 //   resume_ai_runs      the step log of each tailoring run, and each chat turn (the chat's memory)
+//   jd_analysis_cache   the JD analyses, shared by everyone (keyed by the hash of the JD text)
 //
 // A "workspace" is the person's user id: the host pins every request to it (see handler.ts
 // pinWorkspace), so it must be a row in the users table.
 //
-// Still in the key/value store (@offerloop/storage, namespace "redline"):
-//   jd_cache/<sha256 of JD>      the shared JD-analysis cache (moves in phase 4)
-//   workspaces/<workspace>/...   the data from before these tables, left as it was: read only
-//                                by copyOldWorkspace (startup copy, and a browser's old workspace)
+// The data from before these tables (offerloop_kv, namespace "redline", workspaces/<id>/...) is
+// only read, by copyOldWorkspace: the startup copy, and a browser's old workspace.
 
 import { createHash } from "node:crypto";
-import path from "node:path";
 import { database, Prisma, type Db, type ResumeVersion as VersionRow } from "@offerloop/database";
-import { openStorage } from "@offerloop/storage";
+import { legacyKv } from "@offerloop/database/legacy-kv";
 import type { MasterProfile, Resume, ResumeVersion, VersionMeta, Workspace } from "../lib/tailor/types";
 
 const ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
@@ -23,14 +21,6 @@ const MAX_RUN_LOGS = 30;
 const MAX_CHAT_TURNS = 100;
 /** Steps the chat's history shows (as before: its newest 300). */
 const MAX_CHAT_LOG = 300;
-
-export function dataDir(): string {
-  const env = process.env;
-  if (env.REDLINE_DATA_DIR || env.RESUME_TAILOR_DATA_DIR) return (env.REDLINE_DATA_DIR || env.RESUME_TAILOR_DATA_DIR)!;
-  return path.join(env.OFFERLOOP_DATA_DIR || path.join(process.cwd(), ".data"), "redline");
-}
-
-const storage = () => openStorage({ fileRoot: dataDir(), namespace: "redline" });
 
 export const isValidId = (value: string) => ID_RE.test(value ?? "");
 
@@ -43,9 +33,15 @@ function owner(workspace: string): string {
 
 const json = (value: unknown) => value as Prisma.InputJsonValue;
 
-// ── JD analysis cache (key/value store until phase 4) ────────────────────────
+// ── JD analysis cache (jd_analysis_cache) ─────────────────────────────────────
 
+// Analyses don't change once made; kept in memory too, up to a limit.
+const MAX_MEMORY_JDS = 500;
 const jdMemoryCache = new Map<string, unknown>();
+const remember = (key: string, value: unknown) => {
+  if (jdMemoryCache.size >= MAX_MEMORY_JDS) jdMemoryCache.delete(jdMemoryCache.keys().next().value!);
+  jdMemoryCache.set(key, value);
+};
 
 export function jdHash(jdText: string): string {
   const normalized = jdText.trim().toLowerCase().replace(/\s+/g, " ");
@@ -54,19 +50,15 @@ export function jdHash(jdText: string): string {
 
 export async function getCachedJdAnalysis<T>(key: string): Promise<T | null> {
   if (jdMemoryCache.has(key)) return jdMemoryCache.get(key) as T;
-  let data: T | null = null;
-  try {
-    data = await storage().get<T>(`jd_cache/${key}`);
-  } catch (err) {
-    if (!(err instanceof SyntaxError)) throw err; // a damaged entry counts as none
-  }
-  if (data !== null) jdMemoryCache.set(key, data);
-  return data;
+  const row = await database().jdAnalysisCache.findUnique({ where: { key } });
+  if (!row || row.analysis === null) return null;
+  remember(key, row.analysis);
+  return row.analysis as T;
 }
 
 export async function cacheJdAnalysis(key: string, analysis: unknown): Promise<void> {
-  jdMemoryCache.set(key, analysis);
-  await storage().set(`jd_cache/${key}`, analysis);
+  remember(key, analysis);
+  await database().jdAnalysisCache.upsert({ where: { key }, create: { key, analysis: json(analysis) }, update: { analysis: json(analysis) } });
 }
 
 // ── workspace ─────────────────────────────────────────────────────────────────
@@ -277,7 +269,7 @@ export interface WorkspaceCopy {
 }
 
 /**
- * Copy a workspace from the key/value store (as Resume Studio kept it before these tables)
+ * Copy a workspace from offerloop_kv (as Resume Studio kept it before these tables)
  * into a person's rows. Fills only what they don't have yet, so running it again changes
  * nothing; the old keys are left as they are.
  *
@@ -290,7 +282,7 @@ export interface WorkspaceCopy {
 export async function copyOldWorkspace(from: string, to: string, { onlyIntoEmpty = false } = {}): Promise<WorkspaceCopy | null> {
   const src = `workspaces/${owner(from)}`;
   const userId = owner(to);
-  const s = storage();
+  const s = legacyKv("redline");
   const unreadable: string[] = [];
   const get = async <T>(key: string): Promise<T | null> => {
     try {

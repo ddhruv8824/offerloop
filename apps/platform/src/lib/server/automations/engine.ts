@@ -3,14 +3,15 @@
 //
 // Each step is: claim it (a short transaction on the run's row) → do the work (slow, outside any
 // transaction, so progress checks never wait behind a 10-second job search) → record the result
-// (another short transaction). Runs, workflows, the profile, settings and the Tracker are in
-// their tables; the Learn list, approval links and the job agent's key are still in the
-// person's document (offerloop_kv) until those move too.
+// (another short transaction). Everything it reads and writes is in the database tables
+// (shared/database): runs, workflows, the profile, settings, approval links, the agent's key.
 import { formatSalary, insightsFor, type JobInsights } from "@/lib/company-info";
 import { scoreJob, toSearchProfile, type ScoredJob, type SearchProfile } from "@/lib/jobs";
 import { DAILY_APPLY_LIMIT, hiristIdOf } from "@/lib/apply-queue";
 import { approvalMessage, shortApprovalMessage } from "@/lib/approval-message";
-import { LINK_TTL_MS, linkHash, makeApprovalLinks, type MadeLinks } from "@/lib/server/approval-links";
+import type { MadeLinks } from "@/lib/server/approval-links";
+import { makeLinksForRun } from "@/lib/server/repos/approval-links";
+import { getAgentStatus } from "@/lib/server/repos/agent-keys";
 import { sendAndRecord, signalCreds, type SignalCreds, type SignalResult } from "@/lib/server/notify/signal";
 import type { Tx } from "@offerloop/database";
 import { ACTION_BY_ID, type RunJob, type RunStep, type TailoredResume, type Workflow, type WorkflowRun, type WorkflowStep } from "@/lib/workflow-defs";
@@ -28,7 +29,6 @@ import { getSettings, setSignalLast } from "../repos/settings";
 import { addRunJobs, syncAgentResults } from "../repos/tracker";
 import { addSeenJobs, getWorkflow, markScheduled, seenJobIds } from "../repos/workflows";
 import { transaction } from "@offerloop/database";
-import { indexSet, readStore, updateStore } from "../store";
 import { addJobsToLearn } from "../repos/learning";
 import { runCrashed } from "./schedule-events";
 import { configuredSite } from "../public-url";
@@ -434,10 +434,10 @@ async function advance(uid: string, runId: string): Promise<void> {
 
 async function advanceSteps(uid: string, runId: string): Promise<void> {
   for (;;) {
-    // What the step needs: the profile, settings, the job agent (in the person's document), and
+    // What the step needs: the profile, settings, whether the job agent is connected, and
     // the Hirist jobs already queued or done (so a search doesn't offer them again). Read before
     // claiming: nothing is locked meanwhile.
-    const [data, handled, profile, settings] = await Promise.all([readStore(uid), handledHiristIds(uid), getProfile(uid), getSettings(uid)]);
+    const [agent, handled, profile, settings] = await Promise.all([getAgentStatus(uid), handledHiristIds(uid), getProfile(uid), getSettings(uid)]);
     // 1. Claim the next step.
     const claim = await withRun(uid, runId, async (run, tx) => {
       if (!run || run.status !== "running") return null;
@@ -465,7 +465,7 @@ async function advanceSteps(uid: string, runId: string): Promise<void> {
         profile: profile ? toSearchProfile(profile) : undefined,
         seenJobIds: run.workflowId && step.actionId === "jobs.find" ? await seenJobIds(run.workflowId, tx) : [],
         handledHiristIds: handled,
-        agentConnected: Boolean(data.agent),
+        agentConnected: Boolean(agent),
       };
       return { step, ctx, cursor: run.cursor };
     });
@@ -516,20 +516,13 @@ async function advanceSteps(uid: string, runId: string): Promise<void> {
 }
 
 /**
- * A run now waiting for approval: make its one-tap approve links (kept in the person's document)
- * — only when Signal is set up, since the links go in the Signal message.
+ * A run now waiting for approval: make its one-tap approve links (approval_links) — only when
+ * Signal is set up, since the links go in the Signal message.
  */
 async function approvalLinksFor(uid: string, run: WorkflowRun): Promise<Waiting> {
   const creds = signalCreds(await getSettings(uid));
-  return updateStore(uid, (data) => {
-    let links: MadeLinks | undefined;
-    if (creds && run.jobs.length) {
-      const made = makeApprovalLinks(data.approvalLinks, run);
-      data.approvalLinks = made.links;
-      links = made.made;
-    }
-    return { run, links, creds };
-  });
+  const links = creds && run.jobs.length ? await makeLinksForRun(uid, run) : undefined;
+  return { run, links, creds };
 }
 
 /** Send a waiting run's Signal message again, with fresh links (the old ones stop working). */
@@ -539,25 +532,12 @@ export async function resendApproval(uid: string, runId: string): Promise<Signal
   if (!run || run.status !== "waiting_approval") throw new StepFailure("That run isn't waiting for approval any more.");
   const creds = signalCreds(await getSettings(uid));
   if (!creds) throw new StepFailure("Signal isn't set up yet: add your CallMeBot details first.");
-  const made = await updateStore(uid, (data) => {
-    const { links, made } = makeApprovalLinks(data.approvalLinks, run);
-    data.approvalLinks = links;
-    return { links: made, creds };
-  });
   if (!site) throw new StepFailure("The site's address isn't known (set PUBLIC_URL).");
-  await indexLinks(uid, made.links);
-  return sendApproval(uid, made.creds, run, site, made.links);
+  const links = await makeLinksForRun(uid, run);
+  return sendApproval(uid, creds, run, site, links);
 }
 
 const siteUrl = () => configuredSite();
-
-/** Record which person each link belongs to, so /a/<token> can find their run. */
-async function indexLinks(uid: string, links: MadeLinks) {
-  const expiresAt = new Date(Date.now() + LINK_TTL_MS).toISOString();
-  for (const token of [links.all, links.skip, ...links.single.map((s) => s.token)]) {
-    await indexSet("approval-links", linkHash(token), { uid, expiresAt });
-  }
-}
 
 /**
  * Send the approval message. CallMeBot sometimes can't deliver a long, link-heavy message
@@ -583,10 +563,7 @@ function notifyWaiting(uid: string, creds: SignalCreds, run: WorkflowRun, links?
     }).catch(() => {});
     return;
   }
-  void (async () => {
-    if (links) await indexLinks(uid, links);
-    await sendApproval(uid, creds, run, site, links);
-  })().catch((err) => console.error("[signal] approval message failed:", err));
+  void sendApproval(uid, creds, run, site, links).catch((err) => console.error("[signal] approval message failed:", err));
 }
 
 const background = (uid: string, runId: string) =>
