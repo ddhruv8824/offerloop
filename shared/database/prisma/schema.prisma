@@ -95,6 +95,7 @@ model ApplyQueueItem {
   @@index([userId, status, queuedAt])
   @@index([userId, claimedAt])
   @@index([userId, updatedAt(sort: Desc)])
+  @@index([runId])
   @@map("apply_queue")
   @@schema("platform")
 }
@@ -163,7 +164,7 @@ model WorkflowRun {
 
   @@unique([userId, workflowId, scheduledFor])
   @@index([userId, startedAt(sort: Desc)])
-  @@index([userId, workflowId, status])
+  @@index([workflowId])
   @@unique([id, userId])
   @@map("workflow_runs")
   @@schema("platform")
@@ -221,7 +222,6 @@ model User {
   agentKey        AgentKey?
   approvalLinks   ApprovalLink[]
 
-  @@index([email])
   @@map("users")
   @@schema("platform")
 }
@@ -465,7 +465,7 @@ model EmailDetection {
   checkedAt  DateTime            @map("checked_at") @db.Timestamptz(3)
 
   @@id([userId, messageId])
-  @@index([userId, state])
+  @@index([userId, seq(sort: Desc)])
   @@map("email_detections")
   @@schema("platform")
 }
@@ -669,8 +669,7 @@ model ApprovalLink {
   createdAt DateTime       @default(now()) @map("created_at") @db.Timestamptz(3)
 
   @@index([userId, createdAt])
-  @@index([runId])
-  @@index([expiresAt])
+  @@index([runId, userId])
   @@map("approval_links")
   @@schema("platform")
 }
