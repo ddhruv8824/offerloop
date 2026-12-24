@@ -98,6 +98,69 @@ Shared (no owner):
 Resume Studio (`modules/resume-studio`) uses these tables through `@offerloop/database` too; its
 "workspace" is the person's user id (the platform pins every request to it).
 
+## Indexes
+
+Every index matches a query in the code, and every foreign key has an index that starts with it
+(so deleting a workflow, a run or a person never scans a whole table). Reviewed in the final
+phase (migration `20261218120000_index_review`):
+
+| Change | Why |
+|---|---|
+| + `apply_queue (run_id)` | Old runs are pruned; their queue items' `run_id` is set to null through this key |
+| + `workflow_runs (workflow_id)` | Deleting a workflow sets its runs' `workflow_id` to null |
+| `approval_links (run_id)` → `(run_id, user_id)` | Matches the two-column key to `workflow_runs` |
+| `email_detections (user_id, state)` → `(user_id, seq DESC)` | Reads are "newest first per person"; suggestions use the partial index `email_detections_suggested` |
+| − `workflow_runs (user_id, workflow_id, status)` | The unique `(user_id, workflow_id, scheduled_for)` already starts with the same columns |
+| − `users (email)` | Nothing looks members up by email |
+| − `approval_links (expires_at)` | Expired links are cleared per person, by `(user_id, created_at)` |
+
+Partial indexes written by hand in the migrations: `workflow_runs_running` (runs still running, for
+the scheduler's stuck-run check) and `email_detections_suggested`.
+
+## Performance
+
+- **One query per screen, not one per document.** Pages read only their own rows (the Tracker
+  reads its cards and events in two queries; the run list, apply queue, chat and logs are capped
+  with `take`) instead of loading and re-saving a whole per-person JSON document.
+- **Writes change only what changed:** a Tracker move updates one card and adds one event row;
+  new queue items and new timeline lines go in one multi-row `INSERT`.
+- **Atomic counters and claims** (invite uses, pending sign-ups, data steps) replace
+  read-modify-write cycles and in-process locks, so they're correct across servers too.
+- **Lookups by hash are one indexed read** (agent keys, approval links) instead of a separate index document.
+- **Bounded growth:** runs, seen jobs, Gmail detections, AI logs, salary observations and approval
+  links are trimmed to fixed sizes when written.
+- **Pool:** one Prisma client per process, at most `DATABASE_POOL_MAX` (default 3) connections,
+  idle ones closed after 30 s, and a request fails after waiting 10 s for a connection instead of
+  hanging. Transactions hold no slow work (searches and AI calls happen outside them); the shared
+  `transaction()` helper waits at most 10 s to start one and lets it run at most 20 s.
+- **Per-person locks** (`pg_advisory_xact_lock`) serialize one person's read-then-write changes
+  without blocking anyone else.
+
+## Backups and rollback
+
+- **Backups:** Supabase's own backups depend on your plan, so take your own before a risky
+  deploy (and now and then): `pg_dump "$DATABASE_URL" --schema=platform --no-owner > offerloop-platform.sql`
+  (and `--table=public.offerloop_kv` for the old table while it exists).
+- **Rolling back code:** Render → offerloop → **Events** → pick the previous deploy → **Rollback**.
+  Migrations so far only add tables, columns and indexes (the last one only changes indexes),
+  so the previous version runs on the newer schema; nothing needs to be undone in the database.
+- **Restoring data:** `psql "$DATABASE_URL" -f offerloop-platform.sql` into an empty database (or
+  Supabase's own restore), then point `DATABASE_URL` at it.
+
+## Remaining technical debt
+
+- **Migration tooling** (`legacy-kv.ts`, `data-migrations.ts`, `legacy.ts`, the import-workspace
+  route, `copy-kv-to-tables.ts`, `offerloop-kv.ts`) stays until every install has moved over; it
+  does nothing once `offerloop_kv` is gone. A later clean-up can delete it.
+- **Browser-side one-time movers** (workflows from `localStorage` before the server kept them; a
+  browser's Resume Studio workspace from before accounts) stay for the same reason.
+- **One server process:** the scheduler's timers live in the process (data steps and run claims
+  are safe across processes, but timers would fire on each), so run one instance.
+- **JSONB snapshots** (run steps and jobs, workflow steps, resume content, study notes) are read
+  and written whole by design; they'd need columns only if something starts querying inside them.
+- **`jd_analysis_cache` has no expiry** (analyses don't change for the same JD and version); it
+  could be trimmed by age if it ever grows large.
+
 ## Data from older versions (offerloop_kv)
 
 Older versions kept everything in one key/value table, `public.offerloop_kv` (or JSON files in a

@@ -183,9 +183,9 @@ async function write(tx: Tx, uid: string, { state: before, positions }: Loaded, 
       }
     }
   }
-  // In timeline order (seq follows insertion order).
-  for (const { cardId, event } of newEvents) {
-    await tx.applicationEvent.create({ data: { userId: uid, id: event.id, applicationId: cardId, ...eventColumns(event) } });
+  // In timeline order, in one INSERT (seq follows the order of its rows).
+  if (newEvents.length) {
+    await tx.applicationEvent.createMany({ data: newEvents.map(({ cardId, event }) => ({ userId: uid, id: event.id, applicationId: cardId, ...eventColumns(event) })) });
   }
 
   // Emails looked at, and suggestions.

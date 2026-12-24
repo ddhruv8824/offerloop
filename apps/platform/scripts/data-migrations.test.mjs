@@ -24,6 +24,8 @@ before(async () => {
   await db.$executeRawUnsafe(
     "CREATE TABLE IF NOT EXISTS public.offerloop_kv (key text PRIMARY KEY, value text NOT NULL, updated_at timestamptz NOT NULL DEFAULT now())",
   );
+  // Start from an empty old table (earlier runs leave their people in it).
+  await db.$executeRawUnsafe("DELETE FROM public.offerloop_kv");
   const { legacyKv } = await import("@offerloop/database/legacy-kv");
   const writer = (ns) => ({
     set: (key, value) => db.$executeRaw`
@@ -512,4 +514,30 @@ test("without offerloop_kv (removed, or a new install) every step finishes with 
     );
     for (const r of saved) await db.$executeRaw`INSERT INTO public.offerloop_kv (key, value, updated_at) VALUES (${r.key}, ${r.value}, ${r.updated_at})`;
   }
+});
+
+test("verify compares the old records with the tables, and names what's missing", { ...opts, timeout: 120_000 }, async () => {
+  await useTestDatabase();
+  const { execFileSync } = await import("node:child_process");
+  const { TEST_DB } = await import("./test-db.mjs");
+  const verify = () => {
+    try {
+      return { code: 0, out: execFileSync(process.execPath, ["--import", "tsx", "--no-warnings", "scripts/offerloop-kv.ts", "verify"], { env: { ...process.env, DATABASE_URL: TEST_DB }, encoding: "utf8", stdio: "pipe" }) };
+    } catch (err) {
+      return { code: err.status, out: `${err.stdout}${err.stderr}` };
+    }
+  };
+  // Only this person in offerloop_kv (earlier tests leave damaged data on purpose).
+  await db.$executeRawUnsafe("DELETE FROM public.offerloop_kv");
+  const uid = await seed(person());
+  await dm.runDataMigrations(() => {});
+  let r = verify();
+  for (const label of ["workflows: ", "workflow runs: ", "apply queue: ", "learn tools: ", "saved Signal / AI keys: ", "profiles: ", "tracker cards: ", "dsa questions: ", "tailored resumes: "]) {
+    assert.ok(r.out.split("\n").some((l) => l.startsWith("ok") && l.includes(label)), `${label}\n${r.out}`);
+  }
+  // A card that didn't make it shows up.
+  await db.application.delete({ where: { userId_id: { userId: uid, id: "c1" } } });
+  r = verify();
+  assert.equal(r.code, 1);
+  assert.ok(r.out.split("\n").some((l) => l.startsWith("MISS tracker cards:") && l.includes("1 not there (deleted since)")), r.out);
 });

@@ -33,16 +33,20 @@ their own.
 
 ## Run it locally
 
-Requirements: Node 22, pnpm 10.
+Requirements: Node 22, pnpm 10, and a Postgres database (Docker is the quickest way; a free
+Supabase project's session pooler string works too).
 
 ```bash
 pnpm install
+docker run -d --name offerloop-db -p 5432:5432 -e POSTGRES_PASSWORD=dev postgres:16
+cp apps/platform/.env.example apps/platform/.env.local   # set DATABASE_URL=postgresql://postgres:dev@localhost:5432/postgres
+DATABASE_URL=postgresql://postgres:dev@localhost:5432/postgres pnpm --filter @offerloop/database migrate:deploy
 pnpm dev            # http://localhost:3100
 ```
 
-It needs a Postgres database: set `DATABASE_URL` (a local Postgres, or a free Supabase project's
-session pooler string). Without Supabase settings it runs as a **one-person install**: no sign-in,
-your data under the `local` user. Add the settings below to try accounts.
+Without Supabase settings it runs as a **one-person install**: no sign-in, your data under the
+`local` user. Add the settings below to try accounts. Tests: `TEST_DATABASE_URL=<a database you
+don't mind wiping> pnpm test` (without it, the database tests are skipped).
 
 ## Deploy
 
@@ -90,6 +94,28 @@ offerloop/
 ├── services/job-agent/     The Hirist agent that runs on a user's PC
 └── Dockerfile              One image, one process
 ```
+
+```
+ Browser (Next.js pages, React)                     User's PC
+   │  fetch / SSE (tailoring progress)                Hirist agent (services/job-agent)
+   ▼                                                    │ HTTPS, Bearer olk_… key
+ ┌──────────────────────── apps/platform (one Node process) ─────────┴───────────┐
+ │ Route handlers /api/*      Supabase Auth session check → member check          │
+ │ Resume Studio engine (modules/resume-studio/server)                            │
+ │ Workflow engine + timer scheduler (automations/)                                │
+ │ Job Finder (Hirist + company feeds), Gmail scan, Signal (CallMeBot)            │
+ │ Repositories (lib/server/repos/*) ── @offerloop/database (Prisma, pool of 3)   │
+ └───────────────────────────────────────────┬─────────────────────────────────────┘
+                                             ▼
+                          Postgres (Supabase), schema "platform", 25 tables
+                          (the job agent keeps its own, separate Postgres DB)
+```
+
+**Technology:** Next.js 16 (App Router, React 19, Tailwind 4) on Node 22 · TypeScript ·
+Prisma 7 with the `pg` driver adapter · PostgreSQL 16 (Supabase in production) · Supabase Auth ·
+Vercel AI SDK (Gemini, OpenAI, Anthropic, Groq) · pnpm workspaces · Docker · Render (free plan) ·
+Node's built-in test runner. No Redis, queues or separate workers: the scheduler runs in the
+server process and coordinates through the database.
 
 ### Accounts and data
 
