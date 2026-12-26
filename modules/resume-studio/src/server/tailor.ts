@@ -12,16 +12,15 @@
 
 import { atsScore } from "../lib/tailor/ats";
 import { applyChanges } from "../lib/tailor/patch";
-import type { Gap, JdAnalysis, MasterProfile, Resume, TailorEvent, TailorReviewSummary } from "../lib/tailor/types";
+import type { Gap, MasterProfile, Resume, TailorEvent, TailorReviewSummary } from "../lib/tailor/types";
 import { ask as askModel, type LlmConfig, type RunOptions } from "./models";
 import * as prompts from "./prompts";
 import { applyReview, draftForReview } from "./review";
-import { JDAnalysis, TailorPlan, TailorReview, toChanges } from "./schemas";
+import { TailorPlan, TailorReview, toChanges } from "./schemas";
 import * as store from "./store";
 import { supportedSkill, validateChanges } from "./validation";
 
-/** Bump when the JD-analysis prompt/schema changes, to skip stale cache entries. */
-const JD_ANALYSIS_VERSION = "v2";
+import { createAnalyzeJdNode } from "./tailor-nodes";
 
 export interface TailorInput {
   workspace: string;
@@ -58,13 +57,8 @@ export async function* runTailor(
   try {
     // 1. analyze_jd
     yield { type: "status", stage: "analyzing", message: "Analyzing JD…" };
-    const cacheKey = `${JD_ANALYSIS_VERSION}-${store.jdHash(jdText)}`;
-    let jd = await store.getCachedJdAnalysis<JdAnalysis>(cacheKey);
-    const cached = jd !== null;
-    if (!jd) {
-      jd = await ask(llm, JDAnalysis, prompts.jdAnalysis(jdText), { signal });
-      await store.cacheJdAnalysis(cacheKey, jd);
-    }
+    const { jdAnalysis: jd, jdCached: cached } =
+      await createAnalyzeJdNode(llm, { signal, ask })({ jdText });
     record("analyze_jd", { jd_analysis: jd, jd_cached: cached });
     yield { type: "jd_analysis", jd_analysis: jd, cached };
 
